@@ -78,7 +78,7 @@ eval_frac <- function(inf_frac_mtx, true_frac_mtx, metrics = c("MAE", "SCorr", "
   # --- Cell-type-wise Correlation (CCorr) ---
   if ("CCorr" %in% metrics){
     type_corrs <- sapply(1:ncol(E), function(j) {
-      cor(E[,j], G[,j], method = "pearson", use = "complete.obs")
+      cor(E[,j], G[,j], method = "spearman", use = "complete.obs")
     })
     results["CCorr"] <- mean(type_corrs, na.rm = TRUE)
   }
