@@ -1,0 +1,68 @@
+---
+title: "Huuki_Clustering"
+format: html
+---
+
+
+```{r}
+#| label: libraries
+#| output: false
+#| warning: false
+library(SingleCellExperiment)
+#library(ggplot2)
+#library(httr)
+#library(data.table)
+
+library(here)
+
+```
+
+```{r}
+#| label: load_full_sce
+#| eval: !expr RECOMPUTE_PREPROCESSING
+#| output: false
+#| warning: false
+
+# Checking if Huuki-Myers data directory exists
+if(!dir.exists(here("data/Data_Huuki-Myers2025_Brain/"))){
+  sce_path_zip <- DeconvoBuddies::fetch_deconvo_data("sce")
+  unzip(sce_path_zip, exdir = here("data/Data_Huuki-Myers2025_Brain/"))
+  rm(sce_path_zip)
+}
+
+# Loading SingleCellExperiment object
+sce <- HDF5Array::loadHDF5SummarizedExperiment(file.path(here("data/Data_Huuki-Myers2025_Brain/"), "sce_DLPFC_annotated"))
+```
+
+```{r}
+library(scuttle)
+library(scran)
+library(scater)
+
+# 2. Pick highly variable genes (recommended; PCA on all genes is noisier)
+dec  <- modelGeneVar(sce)
+hvgs <- getTopHVGs(dec, n = 2000)
+```
+
+```{r}
+# 3. Run PCA
+set.seed(1234)  # needed if an approximate/randomized SVD is used
+sce <- runPCA(sce, ncomponents = 50, subset_row = hvgs)
+```
+
+```{r}
+pcs <- reducedDim(sce, "PCA")           # cells x PCs matrix
+pv  <- attr(pcs, "percentVar")          # % variance explained per PC
+plotReducedDim(sce, dimred = "PCA", colour_by = "cellType_broad_hc")  # or plotPCA(sce)
+```
+
+```{r}
+plotReducedDim(sce, dimred = "PCA", colour_by = "cellType_broad_hc") +
+  scale_colour_manual(values = type_colors, name = "Cell type")
+```
+
+```{r}
+pv <- attr(reducedDim(sce, "PCA"), "percentVar")
+cumsum(pv)[c(10, 20, 30, 50)]
+```
+

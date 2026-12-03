@@ -37,6 +37,7 @@ source(here("BayesPrism/R/optim_functions_MAP.R"))
 
 source(here("R/Omega_tensor.R"))
 source(here("R/DynaPrism.R"))
+source(here("R/DynaPrism_instaprism.R"))
 ```
 
 Requires dataset-specific variables `myPrism` and `C_t_mtx`. They may be obtained for each dataset running the corresponding quarto notebooks:
@@ -68,7 +69,7 @@ oc <- list(
 # 3. DynaPrism
 
 ```{r}
-  tryCatch({
+tryCatch({
     dp_res <- save.run.Omega(
       prism          = myPrism,
       omega.control  = oc,
@@ -76,12 +77,12 @@ oc <- list(
       mixture.name   = mix_data_tag,
       reference.name = ref_data_tag,
       opt.control    = list(update.omega = TRUE, optimizer = "MAP"),
-      #gibbs.control  = list(chain.length = 1000, burn.in = 500, thinning = 2, seed = 123),
-      n.cores        = 4,
+      #sampling.control  = list(chain.length = 1000, burn.in = 500, thinning = 2, seed = 123),
+      n.cores        = 10,
       store.C.input  = "hash",     # or "hash" for beta sweeps; omit to default to "value"
       cache.dir      = here("data/runs")
       )
-    run_id <- paste0("dp_", mix_data_tag, "_", ref_data_tag, "_", paste0(run.hashes(dp_res), collapse = ""), "_b", gsub("\\.", "p", format(dp_res@control_param$gibbs.control$beta, trim = TRUE, scientific = FALSE)))
+    run_id <- paste0("dp_", mix_data_tag, "_", ref_data_tag, "_", paste0(run.hashes(dp_res), collapse = ""), "_b", gsub("\\.", "p", format(dp_res@control_param$sampling.control$beta, trim = TRUE, scientific = FALSE)))
   POST(paste0("https://ntfy.sh/", ntfy_topic),
        body = paste0("Saved ", run_id," successfully"),
        add_headers(Title = "✅ R Process Success"))
@@ -90,6 +91,27 @@ oc <- list(
        body = paste0("Getting ", run_id, " failed: ", e$message),
        add_headers(Title = "❌ R Process ERROR", Priority = "high"))
 })
+```
+
+```{r}
+#| eval: false 
+betas <- c(0, 0.1, 0.2, 0.5, 0.7, 1, 1.4, 2.5, 5)
+runs  <- setNames(lapply(betas, function(b)
+  save.run.Omega(
+      prism          = myPrism,
+      omega.control  = oc,
+      beta           = b,
+      mixture.name   = mix_data_tag,
+      reference.name = ref_data_tag,
+      opt.control    = list(update.omega = TRUE, optimizer = "MAP"),
+      #sampling.control  = list(chain.length = 1000, burn.in = 500, thinning = 2, seed = 123),
+      n.cores        = 10,
+      store.C.input  = "hash",
+      cache.dir      = here("data/runs")
+      )),
+  as.character(betas))
+
+sw  <- sweep_crossmodality(runs, blk_n_meta, metric = "jsd")
 ```
 
 

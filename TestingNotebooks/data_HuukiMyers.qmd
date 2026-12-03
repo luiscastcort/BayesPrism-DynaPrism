@@ -181,8 +181,8 @@ sce$deconv_state <- droplevels(sce$deconv_state)
 sce$deconv_type <- droplevels(sce$deconv_type)
 
 # Get lists of all types and all states
-all_types <- unique(as.vector(sce$deconv_type))
-all_states <- unique(as.vector(sce$deconv_state))
+all_types <- sort(unique(as.vector(sce$deconv_type)))
+all_states <- sort(unique(as.vector(sce$deconv_state)))
 
 # Get type to state map
 type_to_state <- lapply(all_types,function(t)unique(as.vector(sce$deconv_state[sce$deconv_type==t])))
@@ -207,6 +207,38 @@ type_colors <- c(
 )
 
 #type_colors <- setNames(brewer.pal(length(type_to_state), "Set3"), names(type_to_state))
+
+state_colors <- c(
+    "Inhib_01" = "#F14B3D",
+    "Inhib_02" = "#E76B66",
+    "Inhib_03" = "#EE8A78",
+    "Inhib_04" = "#EEA99E",
+    "Inhib_05" = "#F8C2BD",
+    "Inhib_06" = "#F8DFE1",
+    "Excit_11" = "#B4D4E8",
+    "Excit_12" = "#C7DBE9",
+    "Excit_01" = "#227EB6",
+    "Excit_02" = "#2789C7",
+    "Excit_03" = "#418FBF",
+    "Excit_04" = "#5494C9",
+    "Excit_05" = "#589FD1",
+    "Excit_06" = "#6CA5D4",
+    "Excit_07" = "#84ABD8",
+    "Excit_08" = "#87BBDA",
+    "Excit_09" = "#95C3E8",
+    "Excit_10" = "#A4CBDF",
+    "Excit_13" = "#D3E4F4",
+    "Excit_14" = "#E6E8FD",
+    "Excit_15" = "#F2F6F7",
+    "Micro"    = "#5D3A99",
+    "EndoMural_01" = "#F552A3",
+    "EndoMural_02" = "#F7A8CB",
+    "OPC"      = "#DCB035",
+    "Oligo_01" = "#E47021",
+    "Oligo_02" = "#F39F49",
+    "Oligo_03" = "#F3D0AD",
+    "Astro"    = "#31B56A"
+)
 
 state_colors <- unlist(lapply(names(type_to_state), function(ct) {
   states <- sort(type_to_state[[ct]])
@@ -680,7 +712,7 @@ psb_counts <- apply(gt_s_counts, c(1,2), sum, na.rm = TRUE)
 ```
 
 ```{r}
-#| label: new_prism
+#| label: psb_prism
 
 if (file.exists(here("data/NotebookRData/data_HuukiMyers/", "psbPrism.rds"))){
   psbPrism <- readRDS(here("data/NotebookRData/data_HuukiMyers/", "psbPrism.rds"))

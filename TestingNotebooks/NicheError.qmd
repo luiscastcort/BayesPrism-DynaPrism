@@ -1,0 +1,1386 @@
+---
+title: "NicheError"
+format: html
+editor: visual
+---
+
+```{r}
+#| label: setup
+library(ggplot2)
+library(data.table)
+library(SingleCellExperiment)
+library(httr)
+library(lme4)
+library(lmerTest)
+library(tidyverse)
+```
+
+
+# 1. Prepare data
+
+## 1.1 State-Level
+
+```{r}
+#| label: bayesprism_state
+bp_s_counts <- bp_blk@posterior.initial.cellState@Z
+
+bp_s_logCP10k <- apply(bp_s_counts, c(1,3), function(x) log1p((x / sum(x)) * 1e4))
+```
+
+```{r}
+#| label: align_state
+
+gt_s_counts <- gt_s_counts[, dimnames(bp_s_counts)[[2]], dimnames(bp_s_counts)[[3]]]
+gt_s_logCP10k <- gt_s_logCP10k[dimnames(bp_s_logCP10k)[[1]], , dimnames(bp_s_logCP10k)[[3]]]
+```
+
+```{r}
+#| label: residual_table_state
+#library(data.table)
+#library(SingleCellExperiment)
+
+residual_list <- list()
+
+for (n in dimnames(bp_s_logCP10k)[[2]]){
+  #print(paste0(colData(blk)[n,"Sample"], ", ", colData(blk)[n,"library_prep"], "-", colData(blk)[n,"library_type"]))
+  if (colData(blk)[n,"Sample"] %in% dimnames(gt_s_logCP10k)[[2]]){
+    for (s in all_states){
+      temp_dt <- data.table(
+        blk_sample = n,
+        sample = colData(blk)[n,"Sample"],
+        region = tstrsplit(colData(blk)[n,"Sample"], "_")[[2]],
+        library_prep = colData(blk)[n,"library_prep"],
+        library_type = colData(blk)[n,"library_type"],
+        cell_state = s,
+        gene = dimnames(bp_s_logCP10k)[[1]], 
+        counts_gt = gt_s_counts[colData(blk)[n,"Sample"], dimnames(bp_s_logCP10k)[[1]], s],
+        counts_bp = bp_s_counts[n, dimnames(bp_s_logCP10k)[[1]], s],
+        logCP10k_gt = gt_s_logCP10k[dimnames(bp_s_logCP10k)[[1]], colData(blk)[n,"Sample"], s],
+        logCP10k_bp = bp_s_logCP10k[dimnames(bp_s_logCP10k)[[1]], n, s]
+        )
+      temp_dt$counts_res <- temp_dt$counts_gt - temp_dt$counts_bp
+      temp_dt$logCP10k_res <- temp_dt$logCP10k_gt - temp_dt$logCP10k_bp
+      residual_list[[length(residual_list) + 1]] <- temp_dt
+      }
+  }
+}
+
+residual_s <- rbindlist(residual_list)
+
+# Impute absent cell states as zero expression (true biological value)
+residual_s[is.na(counts_gt),   counts_gt   := 0L]
+residual_s[is.na(logCP10k_gt), logCP10k_gt := 0]
+
+# Recompute residuals — for absent states these become -counts_bp / -logCP10k_bp,
+# correctly penalising BayesPrism for assigning expression to absent cell states
+residual_s[, counts_res   := counts_gt - counts_bp]
+residual_s[, logCP10k_res := logCP10k_gt - logCP10k_bp]
+```
+
+```{r}
+#| label: aggregate_state
+
+agg_residual_s <- residual_s[, .(
+  counts_mae = mean(abs(counts_res), na.rm = TRUE),
+  counts_rmse = sqrt(mean(counts_res^2, na.rm = TRUE)),
+  logCP10k_mae = mean(abs(logCP10k_res), na.rm = TRUE),
+  logCP10k_rmse = sqrt(mean(logCP10k_res^2, na.rm = TRUE))
+), by = .(sample, region, library_prep, library_type, cell_state)]
+```
+
+
+```{r}
+#| label: lmm_state
+
+# The Model
+# Fixed effects: region, library_prep, library_type, cell_state
+# Random effect: (1|sample) - intercepts vary by donor
+state_model <- lmer(logCP10k_mae ~ region + library_prep + library_type + cell_state + (1|sample), 
+              data = agg_residual_s)
+
+summary(state_model)
+anova(state_model) # This gives you the 'Type III ANOVA' table for the mixed model
+```
+
+```{r}
+
+# Ensure factors are in a logical order for the plot
+agg_residual_s$library_prep <- factor(agg_residual_s$library_prep, 
+                                      levels = c("Bulk", "Cyto", "Nuc"))
+
+ggplot(agg_residual_s, aes(x = library_prep, y = logCP10k_mae, fill = library_prep)) +
+  # Add boxplots with outliers hidden to avoid double-plotting with geom_jitter
+  geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+  # Add jittered points to show the actual distribution of samples
+  geom_jitter(width = 0.2, size = 0.5, alpha = 0.4) +
+  # Facet by library_type (polyA vs RiboZeroGold)
+  facet_grid(. ~ library_type) +
+  # Customizing the theme for a paper
+  theme_bw() +
+  labs(
+    title = "Deconvolution Error by Library Type and Preparation",
+    x = "Library Preparation (Cell Fraction)",
+    y = "MAE (logCP10k)",
+    fill = "Prep Method"
+  ) +
+  theme(
+    strip.text = element_text(face = "bold"),
+    legend.position = "none" # Usually redundant if X-axis is labeled
+  ) +
+  # Use a colorblind-friendly palette
+  scale_fill_brewer(palette = "Set2")
+
+ggplot(agg_residual_s, aes(x = cell_state, y = logCP10k_mae, fill = cell_state)) +
+  facet_grid(. ~ library_type) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+  geom_jitter(width = 0.2, size = 0.5, alpha = 0.4) +
+  scale_fill_manual(values = state_colors) + 
+  theme_bw() +
+  labs(
+    title = "Deconvolution Error by Cell State",
+    x = "Cell State",
+    y = "MAE (logCP10k)"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1), # Rotate for readability
+    strip.text = element_text(face = "bold"),
+    legend.position = "none" 
+  )
+```
+
+
+```{r}
+#| label: plots_state
+
+plot(state_model, type = c("p", "smooth"))
+
+lattice::qqmath(state_model)
+
+hist(residuals(state_model), breaks = 50, main = "Histogram of Residuals")
+
+# Boxplot of residuals by cell state
+ggplot(data.frame(res = residuals(state_model), state = agg_residual_s[!is.na(logCP10k_mae)]$cell_state), 
+       aes(x = state, y = res)) +
+  geom_boxplot() +
+  coord_flip() + # Makes 29 states readable
+  geom_hline(yintercept = 0, color = "red") +
+  theme_minimal()
+```
+
+## 1.2 Type-Level
+
+```{r}
+#| label: ground_truth_type
+gt_t_counts <- array(NA, dim = c(length(unique(type_sample_counts$meta$Sample)), 
+                                   length(unique(rownames(type_sample_counts$pseudoexp))),
+                                   length(unique(type_sample_counts$meta$Label))),
+                       dimnames = list(unique(type_sample_counts$meta$Sample),
+                                       unique(rownames(type_sample_counts$pseudoexp)),
+                                       unique(type_sample_counts$meta$Label)))
+
+for (col_name in colnames(type_sample_counts$pseudoexp)) {
+  # Parse the sample and state for the current column
+  parts <- unlist(strsplit(col_name, ":::"))
+  n <- parts[1]
+  ct <- parts[2]
+  
+  # Fill the slice: tensor[sample, all genes, cell state]
+  gt_t_counts[n, , ct] <- type_sample_counts$pseudoexp[, col_name]
+}
+
+gt_t_logCP10k <- apply(gt_t_counts, c(1,3), function(x) log1p((x / sum(x)) * 1e4))
+```
+
+```{r}
+#| label: bayesprism_type
+bp_t_counts <- bp_blk@posterior.initial.cellType@Z
+
+bp_t_logCP10k <- apply(bp_t_counts, c(1,3), function(x) log1p((x / sum(x)) * 1e4))
+```
+
+```{r}
+#| label: align_type
+
+gt_t_counts <- gt_t_counts[, dimnames(bp_t_counts)[[2]], dimnames(bp_t_counts)[[3]]]
+gt_t_logCP10k <- gt_t_logCP10k[dimnames(bp_t_logCP10k)[[1]], , dimnames(bp_t_logCP10k)[[3]]]
+```
+
+```{r}
+#| label: residual_table_type
+
+residual_list <- list()
+
+for (n in dimnames(bp_t_logCP10k)[[2]]){
+  #print(paste0(colData(blk)[n,"Sample"], ", ", colData(blk)[n,"library_prep"], "-", colData(blk)[n,"library_type"]))
+  if (colData(blk)[n,"Sample"] %in% dimnames(gt_t_logCP10k)[[2]]){
+    for (t in all_types){
+      temp_dt <- data.table(
+        blk_sample = n,
+        sample = colData(blk)[n,"Sample"],
+        region = tstrsplit(colData(blk)[n,"Sample"], "_")[[2]],
+        library_prep = colData(blk)[n,"library_prep"],
+        library_type = colData(blk)[n,"library_type"],
+        cell_type = t,
+        gene = dimnames(bp_t_logCP10k)[[1]], 
+        counts_gt = gt_t_counts[colData(blk)[n,"Sample"], dimnames(bp_t_logCP10k)[[1]], t],
+        counts_bp = bp_t_counts[n, dimnames(bp_t_logCP10k)[[1]], t],
+        logCP10k_gt = gt_t_logCP10k[dimnames(bp_t_logCP10k)[[1]], colData(blk)[n,"Sample"], t],
+        logCP10k_bp = bp_t_logCP10k[dimnames(bp_t_logCP10k)[[1]], n, t]
+        )
+      temp_dt$counts_res <- temp_dt$counts_gt - temp_dt$counts_bp
+      temp_dt$logCP10k_res <- temp_dt$logCP10k_gt - temp_dt$logCP10k_bp
+      residual_list[[length(residual_list) + 1]] <- temp_dt
+      }
+  }
+}
+
+residual_t <- rbindlist(residual_list)
+
+# Impute absent cell states as zero expression (true biological value)
+residual_t[is.na(counts_gt),   counts_gt   := 0L]
+residual_t[is.na(logCP10k_gt), logCP10k_gt := 0]
+
+# Recompute residuals — for absent states these become -counts_bp / -logCP10k_bp,
+# correctly penalising BayesPrism for assigning expression to absent cell states
+residual_t[, counts_res   := counts_gt - counts_bp]
+residual_t[, logCP10k_res := logCP10k_gt - logCP10k_bp]
+```
+
+```{r}
+#| label: aggregate_type
+
+agg_residual_t <- residual_t[, .(
+  counts_mae = mean(abs(counts_res), na.rm = TRUE),
+  counts_rmse = sqrt(mean(counts_res^2, na.rm = TRUE)),
+  logCP10k_mae = mean(abs(logCP10k_res), na.rm = TRUE),
+  logCP10k_rmse = sqrt(mean(logCP10k_res^2, na.rm = TRUE))
+), by = .(sample, region, library_prep, library_type, cell_type)]
+```
+
+```{r}
+#| label: lmm_type
+# The Model
+# Fixed effects: region, library_prep, library_type, cell_state
+# Random effect: (1|sample) - intercepts vary by donor
+type_model <- lmer(logCP10k_mae ~ region + library_prep + library_type + cell_type + (1|sample), 
+              data = agg_residual_t)
+
+summary(type_model)
+anova(type_model) # This gives you the 'Type III ANOVA' table for the mixed model
+```
+
+```{r}
+#| label: plots_type
+
+plot(type_model, type = c("p", "smooth"))
+
+lattice::qqmath(type_model)
+
+hist(residuals(type_model), breaks = 50, main = "Histogram of Residuals")
+
+# Boxplot of residuals by cell state
+ggplot(data.frame(res = residuals(type_model), type = agg_residual_t[!is.na(logCP10k_mae)]$cell_type), 
+       aes(x = type, y = res)) +
+  geom_boxplot() +
+  coord_flip() + # Makes 29 states readable
+  geom_hline(yintercept = 0, color = "red") +
+  theme_minimal()
+```
+
+## 1.3 Diagnostic Plots
+
+```{r}
+#| label: diagnostic_plot_func
+
+get_diagnostic_panel <- function(model, data, category_col, title_suffix, label_colors) {
+  
+  # CRITICAL FIX: Extract only the data used in the model
+  # This ensures 'cat' and 'residuals' have the same length
+  model_data <- model.frame(model)
+  res_values <- residuals(model)
+  fitted_values <- predict(model)
+  
+  # 1. Residuals vs Fitted
+  p1 <- ggplot(data.frame(fitted = fitted_values, res = res_values), 
+               aes(x = fitted, y = res)) +
+    geom_point(alpha = 0.3, size = 0.5) +
+    geom_smooth(method = "gam", color = "red", se = FALSE) +
+    geom_hline(yintercept = 0, linetype = "dashed") +
+    theme_bw() +
+    labs(title = paste("Residuals vs Fitted:", title_suffix), x = "Fitted Values", y = "Residuals")
+
+  # 2. Q-Q Plot
+  p2 <- ggplot(data.frame(res = res_values), aes(sample = res)) +
+    stat_qq(alpha = 0.3) + stat_qq_line(color = "red") +
+    theme_bw() +
+    labs(title = "Normal Q-Q", x = "Theoretical Quantiles", y = "Sample Quantiles")
+
+  # 3. Histogram
+  p3 <- ggplot(data.frame(res = res_values), aes(x = res)) +
+    geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+    theme_bw() +
+    labs(title = "Residual Distribution", x = "Residuals", y = "Count")
+
+  # 4. Residuals by Category
+  # We pull the category directly from the model_data
+  p4 <- ggplot(data.frame(res = res_values, cat = model_data[[category_col]]), 
+               aes(x = cat, y = res, fill = cat)) +
+    geom_boxplot(outlier.size = 0.5) +
+    coord_flip() +
+    geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+    theme_bw() +
+    theme(legend.position = "none", axis.text.y = element_text(size = 6)) +
+    labs(title = "Residuals by Group", x = category_col, y = "Residuals") +
+    scale_fill_manual(values = label_colors)
+
+  return((p1 | p2 | p3) / p4 + plot_layout(heights = c(1, 2)))
+}
+```
+
+```{r}
+#| label: diagnostic_plot_generation
+#| eval: false
+
+# Generate panels
+panel_state <- get_diagnostic_panel(state_model, agg_residual_s, "cell_state", "Cell-State Model", state_colors)
+panel_type <- get_diagnostic_panel(type_model, agg_residual_t, "cell_type", "Cell-Type Model", type_colors)
+
+# Save as high-res PDF
+ggsave("Supplementary_Figure_Diagnostics.pdf", panel_state, width = 10, height = 12)
+```
+
+
+# 2. NicheNet Regulatory Potential
+```{r}
+#| label: load_regulatory_potential
+# Ligand target matrix. Target genes in rows, ligands in columns.
+ligand_target_matrix <- readRDS(paste0(data_dir, "nichenetr.dat/ligand_target_matrix_nsga2r_final.rds"))
+lr_network <- readRDS(paste0(data_dir, "nichenetr.dat/lr_network_human_21122021.rds"))
+```
+
+```{r}
+#| label: agg_nichenet_potential
+common_ligands <- intersect(colnames(ligand_target_matrix), colnames(get_standardized_intensity(myPrism@phi_cellState@phi)))
+
+agg_nichenet_potential <- data.table(
+  gene = names(rowSums(ligand_target_matrix[, common_ligands])),
+  potential = as.numeric(rowSums(ligand_target_matrix[, common_ligands]))
+)
+setkey(agg_nichenet_potential, gene)
+```
+
+```{r}
+#| label: cor_function
+calc_cor <- function(x, y) {
+  # 1. Identify indices where both x and y are NOT NA
+  ok <- !is.na(x) & !is.na(y)
+  x_clean <- x[ok]
+  y_clean <- y[ok]
+  n <- length(x_clean)
+  
+  # 2. Check for sufficient observations and variance
+  # We need at least 3 points for Spearman and variance > 0 to avoid errors
+  if (n < 3 || sd(x_clean) == 0 || sd(y_clean) == 0) {
+    return(list(rho = as.numeric(NA), p_value = as.numeric(NA)))
+  }
+  
+  # 3. Calculate Spearman Correlation
+  r <- cor(x_clean, y_clean, method = "spearman")
+  
+  # 4. Calculate P-value manually
+  # Handle cases where r is exactly 1 or -1 to avoid division by zero
+  if (abs(r) >= 1) {
+    p <- 0 
+  } else {
+    t_stat <- r * sqrt((n - 2) / (1 - r^2))
+    p <- 2 * pt(-abs(t_stat), df = n - 2)
+  }
+  
+  return(list(rho = r, p_value = p))
+}
+```
+
+## 2.1 State-Level 
+
+```{r}
+#| label: state_potential
+
+setkey(residual_s, gene)
+residual_s[agg_nichenet_potential, potential := i.potential, on = "gene"]
+
+# This should now return real numbers instead of NAs
+cor_by_state <- residual_s[, calc_cor(potential, abs(logCP10k_res)), 
+                               by = .(library_type, library_prep, cell_state)]
+
+# To add the "All" category using the same logic:
+cor_all_states <- residual_s[, calc_cor(potential, abs(logCP10k_res)), 
+                                 by = .(library_type, library_prep)]
+cor_all_states[, cell_state := "All"]
+
+# Combine
+potential_cors_s <- rbind(cor_all_states, cor_by_state, use.names = TRUE)
+```
+
+```{r}
+#| label: state_potential_heatmap
+
+potential_cors_s[, cell_state := factor(cell_state)]
+y_levels <- levels(potential_cors_s$cell_state)
+label_colors <- state_colors[y_levels]
+
+ggplot(potential_cors_s, aes(x = library_prep, y = cell_state, fill = rho)) +
+  geom_tile(color = "white") + # White border makes the tiles pop
+  facet_grid(. ~ library_type, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, name = "Rho") +
+  theme_minimal() +
+  labs(title = "BayesPrism Residual Correlation With NicheNet Regulatory Potential",
+       x = "Library Preparation",
+       y = "Cell State") +
+  theme(
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9),
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # The "Color Bar" trick:
+    axis.ticks.y = element_line(color = label_colors, linewidth = 3),
+    axis.ticks.length.y = unit(0.4, "cm") 
+  ) # Rotates labels if they overlap
+```
+
+```{r}
+subset_dt <- residual_s[!is.na(potential) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        & potential > quantile(potential, 0.005, na.rm = TRUE)
+                        & potential < quantile(potential, 0.995, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+
+rho_labels <- potential_cors_s[cell_state == "All"]
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos := max(subset_dt$potential)*0.75]
+rho_labels[, y_pos := 0.1]
+
+# Funtion for getting means with 95% CI and counts
+boot_with_counts <- function(x) {
+  boot_res <- mean_cl_normal(x)
+  boot_res$counts <- length(x)
+  return(boot_res)
+}
+
+
+
+plot_nicheerror_s <- ggplot(subset_dt, aes((potential), abs(logCP10k_res))) +
+  # Divide plot in pannels for each technical modality
+  facet_grid(library_prep ~ library_type) + 
+  
+  # Binned MAE per cell type
+  stat_summary_bin(
+      fun.data = boot_with_counts, 
+      geom = "pointrange", 
+      bins = 50, 
+      fatten = 1.2,
+      size = 0.8,
+      aes(alpha = after_stat(counts)
+          , colour = cell_state
+          ) 
+  ) + scale_colour_manual(values = state_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = "Aggregated NicheNet Regulatory Potential", 
+       y = "Binned Mean Absolute Error (Log-Fold Change, 95% CI)",
+       colour = "Cell State",
+       alpha = "Gene-State Pairs per Bin") + 
+  theme_minimal() + 
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        strip.text = element_text(face = "bold", size = 11)) 
+
+plot_nicheerror_s
+```
+
+## 2.2 Type-Level
+
+```{r}
+#| label: type_potential
+setkey(residual_t, gene)
+residual_t[agg_nichenet_potential, potential := i.potential, on = "gene"]
+
+# This should now return real numbers instead of NAs
+cor_by_type <- residual_t[, calc_cor(potential, abs(logCP10k_res)), 
+                               by = .(library_type, library_prep, cell_type)]
+
+# To add the "All" category using the same logic:
+cor_all_types <- residual_t[, calc_cor(potential, abs(logCP10k_res)), 
+                                 by = .(library_type, library_prep)]
+cor_all_types[, cell_type := "All"]
+
+# Combine
+potential_cors_t <- rbind(cor_all_types, cor_by_type, use.names = TRUE)
+```
+
+```{r}
+#| label: type_potential_heatmap
+
+potential_cors_t[, cell_type := factor(cell_type)]
+y_levels <- levels(potential_cors_t$cell_type)
+label_colors <- type_colors[y_levels]
+
+potential_heatmap_t <- ggplot(potential_cors_t, aes(x = library_prep, y = cell_type, fill = rho)) +
+  geom_tile(color = "white") + # White border makes the tiles pop
+  facet_grid(. ~ library_type, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, name = "Rho") +
+  theme_minimal() +
+  labs(title = "NicheNet Reg. Potential vs. Abs BayesPrism Error",
+       x = "Library Preparation",
+       y = "Cell Type") +
+  theme(
+    plot.title.position = "plot",
+    plot.title = element_text(hjust = 0.5, size = 14),
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9),
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # The "Color Bar" trick:
+    axis.ticks.y = element_line(color = label_colors, linewidth = 3),
+    axis.ticks.length.y = unit(0.4, "cm") 
+  ) # Rotates labels if they overlap
+
+ggsave(
+    filename = "potential_heatmap_t.svg", 
+    plot = potential_heatmap_t, 
+    width = (5.85)*0.8, 
+    height = (4.23)*0.8, 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+
+```
+
+```{r}
+subset_dt <- residual_t[!is.na(potential) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        #& potential > quantile(potential, 0.005, na.rm = TRUE)
+                        & potential < quantile(potential, 0.99, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+rho_labels <- potential_cors_t[cell_type == "All"] # or cell_type == "All" depending on your naming
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos := 0.1]
+rho_labels[, y_pos := 0.75]
+
+ggplot(subset_dt, aes(potential, abs(logCP10k_res), alpha = after_stat(count)
+                      , colour = cell_type
+                      )) +
+  facet_grid(library_prep ~ library_type) +
+  stat_summary_bin(fun.data = function(x) {
+    data.frame(
+      y = mean(x),
+      count = length(x)
+      )
+    }, 
+    geom = "point", 
+    bins = 100,
+    size = 1) +
+  scale_colour_manual(values = type_colors) +
+  
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            size = 3.5, 
+            hjust = 0) +
+  
+  #scale_color_brewer(palette = "Paired") +
+  labs(x = "Aggregated Niche Net Regulatory Potential", 
+       y = "Mean Absolute Error (Log-Fold Change)",
+       colour = "Technical Modality"
+       ) +
+  theme_minimal() +
+  guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical") 
+```
+
+```{r}
+subset_dt <- residual_t[!is.na(potential) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        #& potential > quantile(potential, 0.005, na.rm = TRUE)
+                        & potential < quantile(potential, 0.99, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+
+rho_labels <- potential_cors_t[cell_type == "All"]
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos := max(subset_dt$potential)*0.5]
+rho_labels[, y_pos := 0.1]
+
+# Funtion for getting means with 95% CI and counts
+boot_with_counts <- function(x) {
+  boot_res <- mean_cl_normal(x)
+  boot_res$counts <- length(x)
+  return(boot_res)
+}
+
+plot_nicheerror_t <- ggplot(subset_dt, aes(potential, abs(logCP10k_res))) +
+  # Divide plot in pannels for each technical modality
+  facet_grid(library_prep ~ library_type) + 
+  
+  # Binned MAE per cell type
+  stat_summary_bin(
+      fun.data = boot_with_counts, 
+      geom = "pointrange", 
+      bins = 50, 
+      fatten = 1.2,
+      size = 0.5,
+      aes(alpha = after_stat(counts)
+          , colour = cell_type
+          ) 
+  ) +
+  scale_colour_manual(values = type_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = "Aggregated Niche Net Regulatory Potential", 
+       y = "Bin Mean Absolute Error (Log-Fold Change, 95% CI)",
+       colour = "Cell Type",
+       alpha = "Gene-Type Pairs per Bin") + 
+  theme_minimal() + 
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        strip.text = element_text(face = "bold", size = 11)) 
+
+#ggsave(
+#    filename = "plot_nicheerror_t.svg", 
+#    plot = plot_nicheerror_t, 
+#    width = (5.85)*0.85, 
+#    height = (8.75)*0.85, 
+#    units = "in" # Can also use "cm", "mm", or "px"
+#)
+```
+
+```{r}
+#| eval: false
+
+# 1. Summarize the data first (This handles the heavy math once)
+# We use mean_cl_normal here for speed; at your N, it is perfectly fine.
+summary_dt <- subset_dt[, {
+  res <- Hmisc::smean.cl.boot(abs(logCP10k_res))
+  .(y = res[1], ymin = res[2], ymax = res[3], counts = .N)
+}, by = .(library_prep, library_type, cell_type, 
+          potential_bin = cut_interval(potential, n = 50))]
+
+# 2. Convert potential_bin back to a numeric midpoint for plotting
+summary_dt[, potential_mid := as.numeric( sub("[^,]+,([^]]+)\\]", "\\1", potential_bin) )]
+
+# 3. Now the plot uses 'summary_dt' (tiny) instead of 'subset_dt' (massive)
+plot_nicheerror_t <- ggplot(summary_dt, aes(x = potential_mid, y = y, color = cell_type)) +
+  facet_grid(library_prep ~ library_type) +
+  
+  geom_pointrange(aes(ymin = ymin, ymax = ymax, alpha = counts), fatten = 1.2, size = 0.6) + 
+  scale_colour_manual(values = type_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = "Aggregated Niche Net Regulatory Potential", 
+       y = "Mean Absolute Error (Log-Fold Change, 95% CI)",
+       colour = "Cell Type",
+       alpha = "Gene-State Pairs per Bin") + 
+  theme_minimal() + 
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+            strip.text = element_text(face = "bold", size = 11)) 
+
+# 4. Now, saveRDS(plot_nicheerror_t) will save the PRE-CALCULATED points.
+# Opening it later will be instantaneous.
+```
+
+
+# 3. Niche Pressure
+
+## 3.1 State-Level
+
+```{r}
+#| label: get_Omega_s
+
+tryCatch({
+  Omega_s <- build_Omega(phi = myPrism@phi_cellState@phi, 
+                         ligand_target_matrix = (ligand_target_matrix), 
+                         C_input = (C_t_mtx), 
+                         lr_network = lr_network, 
+                         mask_threshold = 0, 
+                         masking_type = "soft")
+  saveRDS(Omega_s, file=paste0(data_dir, "NotebookRData/NicheError/", "Omega_s.rds"))
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = "Saved Omega_s successfully",
+       add_headers(Title = "✅ R Process Success")
+       )
+}, error = function(e) {
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = paste0("Getting Omega_s failed: ", e$message),
+       add_headers(Title = "❌ R Process ERROR", Priotity = "high")
+       )
+})
+```
+
+```{r}
+#| label: niche_pressure_s
+
+#C_t_dt <- (as.data.table(as.table(C_t_mtx)))
+#setnames(C_t_dt, c("ligand", "gene", "context"))
+
+#C_s_dt <- (as.data.table(as.table(C_s_mtx)))
+#setnames(C_s_dt, c("ligand", "gene", "context"))
+
+# Fetch ground truth proportions
+true_props_s <- as.data.table(colData(sce))[, .N, by = .(deconv_state, ref_sample)][, proportion := N / sum(N), by = ref_sample]
+true_props_s[, N := NULL] # Remove the count column
+setnames(true_props_s, 
+         old = c("deconv_state", "ref_sample"), 
+         new = c("cell_state", "sample"))
+
+# Make Omega_s into a data table
+sender_pressure_s <- as.data.table(as.table(Omega_s))
+setnames(sender_pressure_s, c("Sender", "Receiver", "gene", "sender_pressure"))
+
+# Calculate niche pressures
+niche_pressure_s <- merge(
+  true_props_s[, .(sample, cell_state, proportion)], 
+  sender_pressure_s, 
+  by.x = "cell_state", 
+  by.y = "Sender", 
+  allow.cartesian = TRUE
+)[, .(niche_pressure = sum(sender_pressure * proportion)), 
+    by = .(sample, cell_state = Receiver, gene)]
+
+# Add niche_pressure column to residual data table
+residual_s[niche_pressure_s, niche_pressure := i.niche_pressure, on = .(sample, cell_state, gene)]
+```
+
+```{r}
+#| label: s_niche_pressure_cors
+
+# Get correlations for individual groups
+cor_by_state <- residual_s[, calc_cor(abs(niche_pressure), abs(logCP10k_res)), 
+                               by = .(library_type, library_prep, cell_state)]
+
+# Get global correlations
+cor_all_states <- residual_s[, calc_cor(abs(niche_pressure), abs(logCP10k_res)), 
+                                 by = .(library_type, library_prep)]
+cor_all_states[, cell_state := "All"]
+
+# Combine individual and global correlations
+pressure_cors_s <- rbind(cor_all_states, cor_by_state, use.names = TRUE)
+```
+
+```{r}
+#| label: state_pressure_heatmap
+
+# Set up cell group colours
+pressure_cors_s[, cell_state := factor(cell_state)]
+y_levels <- levels(pressure_cors_s$cell_state)
+label_colors <- state_colors[y_levels]
+
+ggplot(pressure_cors_s, aes(x = library_prep, y = cell_state, fill = rho)) +
+  geom_tile(color = "white") + 
+  
+  facet_grid(. ~ library_type, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, name = "Rho") +
+  theme_minimal() +
+  labs(title = "BayesPrism Abs Residual Correlation With Abs Niche Pressure",
+       x = "Library Preparation",
+       y = "Cell State") +
+  theme(
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9),
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # The "Color Bar" trick:
+    axis.ticks.y = element_line(color = label_colors, linewidth = 3),
+    axis.ticks.length.y = unit(0.4, "cm") 
+  ) # Rotates labels if they overlap
+
+write.table(pressure_cors_s, "clipboard", sep="\t", row.names=FALSE)
+```
+
+```{r}
+subset_dt <- residual_s[!is.na(niche_pressure) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        #& (niche_pressure < 0 & logCP10k_res > 0)
+                        & niche_pressure > quantile(niche_pressure, 0.005, na.rm = TRUE)
+                        & niche_pressure < quantile(niche_pressure, 0.995, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+
+rho_labels <- pressure_cors_s[cell_state == "All"]
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos := max(subset_dt$niche_pressure)*0.75]
+rho_labels[, y_pos := 0.1]
+
+# Funtion for getting means with 95% CI and counts
+boot_with_counts <- function(x) {
+  boot_res <- mean_cl_normal(x)
+  boot_res$counts <- length(x)
+  return(boot_res)
+}
+
+plot_nichepressure_s <- ggplot(subset_dt, aes(abs(niche_pressure), abs(logCP10k_res))) +
+  # Divide plot in pannels for each technical modality
+  facet_grid(library_prep ~ library_type) + 
+  
+  # Binned MAE per cell type
+  stat_summary_bin(
+      fun.data = boot_with_counts, 
+      geom = "pointrange", 
+      bins = 50, 
+      fatten = 1.2,
+      size = 0.8,
+      aes(alpha = after_stat(counts)
+          , colour = cell_state
+          ) 
+  ) + scale_colour_manual(values = state_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = "Niche Pressure", 
+       y = "Mean Error (Log-Fold Change, 95% CI)",
+       colour = "Cell State",
+       alpha = "Gene-State Pairs per Bin") + 
+  theme_minimal() + 
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        strip.text = element_text(face = "bold", size = 11)) 
+
+plot_nichepressure_s
+```
+
+## 3.2 Type-Level
+
+```{r}
+#| label: get_Omega_t
+
+tryCatch({
+  Omega_t <- build_Omega(phi = myPrism@phi_cellType@phi, 
+                         ligand_target_matrix = (ligand_target_matrix), 
+                         C_input = (C_t_mtx), 
+                         lr_network = lr_network, 
+                         mask_threshold = 0, 
+                         masking_type = "soft")
+  saveRDS(Omega_t, file=paste0(data_dir, "NotebookRData/NicheError/", "Omega_t.rds"))
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = "Saved Omega_t successfully",
+       add_headers(Title = "✅ R Process Success")
+       )
+}, error = function(e) {
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = paste0("Getting Omega_t failed: ", e$message),
+       add_headers(Title = "❌ R Process ERROR", Priotity = "high")
+       )
+})
+```
+
+```{r}
+#| label: niche_pressure_t
+
+#C_t_dt <- (as.data.table(as.table(C_t_mtx)))
+#setnames(C_t_dt, c("ligand", "gene", "context"))
+
+#C_s_dt <- (as.data.table(as.table(C_s_mtx)))
+#setnames(C_s_dt, c("ligand", "gene", "context"))
+
+# Fetch ground truth proportions
+true_props_t <- as.data.table(colData(sce))[, .N, by = .(deconv_type, ref_sample)][, proportion := N / sum(N), by = ref_sample]
+true_props_t[, N := NULL] # Remove the count column
+setnames(true_props_t, 
+         old = c("deconv_type", "ref_sample"), 
+         new = c("cell_type", "sample"))
+
+# Make Omega_s into a data table
+sender_pressure_t <- as.data.table(as.table(Omega_t))
+setnames(sender_pressure_t, c("Sender", "Receiver", "gene", "sender_pressure"))
+
+# Calculate niche pressures
+niche_pressure_t <- merge(
+  true_props_t[, .(sample, cell_type, proportion)], 
+  sender_pressure_t, 
+  by.x = "cell_type", 
+  by.y = "Sender", 
+  allow.cartesian = TRUE
+)[, .(niche_pressure = sum(sender_pressure * proportion)), 
+    by = .(sample, cell_type = Receiver, gene)]
+
+# Add niche_pressure column to residual data table
+residual_t[niche_pressure_t, niche_pressure := i.niche_pressure, on = .(sample, cell_type, gene)]
+```
+
+```{r}
+# This should now return real numbers instead of NAs
+cor_by_type <- residual_t[, calc_cor((niche_pressure), (logCP10k_res)), 
+                               by = .(library_type, library_prep, cell_type)]
+
+# To add the "All" category using the same logic:
+cor_all_types <- residual_t[, calc_cor((niche_pressure), (logCP10k_res)), 
+                                 by = .(library_type, library_prep)]
+cor_all_types[, cell_type := "All"]
+
+# Combine
+pressure_cors_t <- rbind(cor_all_types, cor_by_type, use.names = TRUE)
+pressure_cors_t[1:6]
+```
+
+```{r}
+#| label: type_pressure_heatmap
+
+pressure_cors_t[, cell_type := factor(cell_type)]
+y_levels <- levels(pressure_cors_t$cell_type)
+label_colors <- type_colors[y_levels]
+
+pressure_heatmap_t <- ggplot(pressure_cors_t, aes(x = library_prep, y = cell_type, fill = rho)) +
+  geom_tile(color = "white") + # White border makes the tiles pop
+  facet_grid(. ~ library_type, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, name = "Rho") +
+  theme_minimal() +
+  labs(title = "Niche Pressure vs. BayesPrism Error",
+       x = "Library Preparation",
+       y = "Cell Type") +
+  theme(
+    plot.title.position = "plot",
+    plot.title = element_text(hjust = 0.5, size = 14),
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9),
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # The "Color Bar" trick:
+    axis.ticks.y = element_line(color = label_colors, linewidth = 3),
+    axis.ticks.length.y = unit(0.4, "cm") 
+  ) # Rotates labels if they overlap
+
+pressure_heatmap_t
+
+ggsave(
+    filename = "pressure_heatmap_t.svg", 
+    plot = pressure_heatmap_t, 
+    width = (5.85)*0.8, 
+    height = (4.23)*0.8, 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+```
+
+```{r}
+subset_dt <- residual_t[!is.na(niche_pressure) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        & niche_pressure > quantile(niche_pressure, 0.005, na.rm = TRUE)
+                        & niche_pressure < quantile(niche_pressure, 0.995, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+
+rho_labels <- pressure_cors_t[cell_type == "All"]
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos := max(subset_dt$niche_pressure)*(0.5)]
+rho_labels[, y_pos := 0.1]
+
+# Funtion for getting means with 95% CI and counts
+boot_with_counts <- function(x) {
+  boot_res <- mean_cl_normal(x)
+  boot_res$counts <- length(x)
+  return(boot_res)
+}
+
+plot_nichepressure_t <- ggplot(subset_dt, aes((niche_pressure), (logCP10k_res))) +
+  # Divide plot in pannels for each technical modality
+  facet_grid(library_prep ~ library_type) + 
+  
+  # Binned MAE per cell type
+  stat_summary_bin(
+      fun.data = boot_with_counts, 
+      geom = "pointrange", 
+      bins = 50, 
+      fatten = 1.2,
+      size = 0.5,
+      aes(alpha = after_stat(counts)
+          , colour = cell_type
+          ) 
+  ) + scale_colour_manual(values = type_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = "Niche Pressure", 
+       y = "Bin Mean Error (Log-Fold Change, 95% CI)",
+       alpha = "Gene-Type Pairs per Bin",
+       colour = "Cell Type") + 
+  theme_minimal() + 
+  guides(
+    alpha = guide_legend(order = 1),
+    colour = guide_legend(order = 2)
+  ) +
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        strip.text = element_text(face = "bold", size = 11)) 
+
+ggsave(
+    filename = "plot_nichepressure_t.svg", 
+    plot = plot_nichepressure_t, 
+    width = (5.85)*0.85, 
+    height = (8.75)*0.85, 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+```
+
+# Test
+
+## State-Level
+
+```{r}
+#lookup <- tConsensus_t[, mean(Z_norm), by = .(Gene)]
+#setnames(lookup, c("gene", "test"))
+
+beta <- 1.5
+
+lookup <- niche_pressure_s
+
+phi_s <- myPrism@phi_cellState@phi
+phi_s <- as.data.table(as.table(phi_s))
+setnames(phi_s, c("cell_state", "gene", "phi"))
+
+lookup[true_props_s, proportion := i.proportion, on = .(sample, cell_state)]
+lookup[is.na(proportion), proportion := 0]
+lookup[phi_s, phi := i.phi, on = .(cell_state, gene)]
+lookup[, bp := proportion * phi]
+
+lookup[, bp_prob := bp / sum(bp, na.rm = TRUE), by = .(sample, gene)]
+
+lookup[agg_nichenet_potential, potential := i.potential, on = .(gene)]
+
+#lookup[, delta_pressure := niche_pressure - mean(niche_pressure, na.rm = TRUE), by = .(cell_state, gene)]
+#lookup[, dp := bp * exp(beta * delta_pressure)]
+lookup$dp <- lookup$bp * exp(beta * lookup$niche_pressure)#log2(1+2^(beta * lookup$niche_pressure))
+
+lookup[, dp_prob := dp / sum(dp, na.rm = TRUE), by = .(sample, gene)]
+
+lookup$test <- lookup$dp_prob - lookup$bp_prob
+#lookup[, test := niche_pressure - mean(niche_pressure), by = .(cell_state, gene)]
+
+residual_s[lookup, test := i.test, on = .(sample, gene, cell_state)]
+#residual_s[lookup, bp_prob := i.bp_prob, on = .(sample, gene, cell_state)]
+```
+
+```{r}
+#| label: s_niche_test_cors
+
+# Get correlations for individual groups
+cor_by_state <- residual_s[, calc_cor(abs(test), abs(logCP10k_res)), 
+                               by = .(library_type, library_prep, cell_state)]
+
+# Get global correlations
+cor_all_states <- residual_s[, calc_cor(abs(test), abs(logCP10k_res)), 
+                                 by = .(library_type, library_prep)]
+cor_all_states[, cell_state := "All"]
+
+# Combine individual and global correlations
+test_cors_s <- rbind(cor_all_states, cor_by_state, use.names = TRUE)
+
+write.table(test_cors_s$rho, "clipboard", sep="\t", row.names=FALSE)
+```
+
+```{r}
+#| label: state_prob_heatmap
+
+# Set up cell group colours
+test_cors_s[, cell_state := factor(cell_state)]
+y_levels <- levels(test_cors_s$cell_state)
+label_colors <- state_colors[y_levels]
+
+ggplot(test_cors_s, aes(x = library_prep, y = cell_state, fill = rho)) +
+  geom_tile(color = "white") + 
+  
+  facet_grid(. ~ library_type, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, name = "Rho") +
+  theme_minimal() +
+  labs(title = paste0("BayesPrism Residual Correlation With Probability Shift (β = ", beta, ")"),
+       x = "Library Preparation",
+       y = "Cell State") +
+  theme(
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9),
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # The "Color Bar" trick:
+    axis.ticks.y = element_line(color = label_colors, linewidth = 3),
+    axis.ticks.length.y = unit(0.4, "cm") 
+  ) # Rotates labels if they overlap
+```
+
+```{r}
+subset_dt <- residual_s[!is.na(test) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        #& (logCP10k_res < 0)
+                        & test > quantile(test, 0.005, na.rm = TRUE)
+                        & test < quantile(test, 0.995, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+
+rho_labels <- test_cors_s[cell_state == "All"]
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos :=  (max(subset_dt$test))*0.75]
+rho_labels[, y_pos := 0]
+
+# Funtion for getting means with 95% CI and counts
+boot_with_counts <- function(x) {
+  boot_res <- mean_cl_normal(x)
+  boot_res$counts <- length(x)
+  return(boot_res)
+}
+
+plot_prob_s <- ggplot(subset_dt, aes(abs(test), abs(logCP10k_res))) +
+  # Divide plot in pannels for each technical modality
+  facet_grid(library_prep ~ library_type) + 
+  
+  # Binned MAE per cell type
+  stat_summary_bin(
+      fun.data = boot_with_counts, 
+      geom = "pointrange", 
+      bins = 50, 
+      fatten = 1.2,
+      size = 0.8,
+      aes(alpha = after_stat(counts)
+          , colour = cell_state
+          ) 
+  ) + scale_colour_manual(values = state_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = paste0("Absolute Probability Shift (β = ", beta, ")"), 
+       y = "Bin Mean Absolute Error (Log-Fold Change, 95% CI)",
+       colour = "Cell State",
+       alpha = "Gene-State Pairs per Bin") + 
+  theme_minimal() + 
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        strip.text = element_text(face = "bold", size = 11)) + ylim(0, 1.25)
+
+#plot_prob_s
+```
+
+## Type-Level
+
+```{r}
+#lookup <- tConsensus_t[, mean(Z_norm), by = .(Gene)]
+#setnames(lookup, c("gene", "test"))
+
+beta <- 1.5
+
+lookup <- niche_pressure_t
+
+phi_t <- myPrism@phi_cellType@phi
+phi_t <- as.data.table(as.table(phi_t))
+setnames(phi_t, c("cell_type", "gene", "phi"))
+
+lookup[true_props_t, proportion := i.proportion, on = .(sample, cell_type)]
+lookup[is.na(proportion), proportion := 0]
+lookup[phi_t, phi := i.phi, on = .(cell_type, gene)]
+lookup[, bp := proportion * phi]
+
+lookup[, bp_prob := bp / sum(bp, na.rm = TRUE), by = .(sample, gene)]
+
+lookup[agg_nichenet_potential, potential := i.potential, on = .(gene)]
+
+#lookup[, delta_pressure := niche_pressure - mean(niche_pressure, na.rm = TRUE), by = .(cell_state, gene)]
+#lookup[, dp := bp * exp(beta * delta_pressure)]
+lookup$dp <- lookup$bp * exp(beta * lookup$niche_pressure)#log2(1+2^(beta * lookup$niche_pressure))
+
+lookup[, dp_prob := dp / sum(dp, na.rm = TRUE), by = .(sample, gene)]
+
+lookup$test <- lookup$dp_prob - lookup$bp_prob
+#lookup[, test := niche_pressure - mean(niche_pressure), by = .(cell_state, gene)]
+
+residual_t[lookup, test := i.test, on = .(sample, gene, cell_type)]
+#residual_s[lookup, bp_prob := i.bp_prob, on = .(sample, gene, cell_state)]
+```
+
+```{r}
+#| label: s_niche_test_cors
+
+# Get correlations for individual groups
+cor_by_type <- residual_t[, calc_cor((test), (logCP10k_res)), 
+                               by = .(library_type, library_prep, cell_type)]
+
+# Get global correlations
+cor_all_types <- residual_t[, calc_cor((test), (logCP10k_res)), 
+                                 by = .(library_type, library_prep)]
+cor_all_types[, cell_type := "All"]
+
+# Combine individual and global correlations
+test_cors_t <- rbind(cor_all_types, cor_by_type, use.names = TRUE)
+
+write.table(test_cors_t$rho, "clipboard", sep="\t", row.names=FALSE)
+```
+
+```{r}
+#| label: state_prob_heatmap
+
+# Set up cell group colours
+test_cors_t[, cell_type := factor(cell_type)]
+y_levels <- levels(test_cors_t$cell_type)
+label_colors <- type_colors[y_levels]
+
+ggplot(test_cors_t, aes(x = library_prep, y = cell_type, fill = rho)) +
+  geom_tile(color = "white") + 
+  
+  facet_grid(. ~ library_type, scales = "free_x", space = "free_x") +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", 
+                       midpoint = 0, name = "Rho") +
+  theme_minimal() +
+  labs(title = paste0("Probability Shift (β = ", beta, ") vs. BayesPrism Error"),
+       x = "Library Preparation",
+       y = "Cell Type") +
+  theme(
+    strip.text = element_text(face = "bold", size = 11),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    axis.text.y = element_text(size = 9),
+    panel.spacing = unit(1.5, "lines"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # The "Color Bar" trick:
+    axis.ticks.y = element_line(color = label_colors, linewidth = 3),
+    axis.ticks.length.y = unit(0.4, "cm") 
+  ) # Rotates labels if they overlap
+```
+
+```{r}
+subset_dt <- residual_t[!is.na(test) & !is.na(logCP10k_res) 
+                        #& library_type == "RiboZeroGold" 
+                        #& library_prep == "Nuc" 
+                        #& (logCP10k_res < 0)
+                        & test > quantile(test, 0.05, na.rm = TRUE)
+                        & test < quantile(test, 0.95, na.rm = TRUE)
+                        ]
+#subset_dt[, group_label := paste(library_type, library_prep, sep = " - ")]
+
+rho_labels <- test_cors_t[cell_type == "All"]
+rho_labels[, label_text := paste0("ρ = ", round(rho, 4))]
+rho_labels[, x_pos :=  min(abs(subset_dt$test)) + 0.75*(max(abs(subset_dt$test))-min(abs(subset_dt$test)))]
+rho_labels[, y_pos := 0.1]
+
+# Funtion for getting means with 95% CI and counts
+boot_with_counts <- function(x) {
+  boot_res <- mean_cl_normal(x)
+  boot_res$counts <- length(x)
+  return(boot_res)
+}
+
+plot_prob_t <- ggplot(subset_dt, aes((test), (logCP10k_res))) +
+  # Divide plot in pannels for each technical modality
+  facet_grid(library_prep ~ library_type) + 
+  
+  # Binned MAE per cell type
+  stat_summary_bin(
+      fun.data = boot_with_counts, 
+      geom = "pointrange", 
+      bins = 50, 
+      fatten = 1.2,
+      size = 0.8,
+      aes(alpha = after_stat(counts)
+          , colour = cell_type
+          ) 
+  ) + scale_colour_manual(values = type_colors) +
+  
+  # Add labels for the global correlation
+  geom_text(data = rho_labels, 
+            aes(x = x_pos, y = y_pos, label = label_text), 
+            inherit.aes = FALSE, # Important: stops text from being colored by cell_type
+            color = "black", 
+            fontface = "italic", 
+            #parse = TRUE,
+            size = 3.5, 
+            hjust = 0) + 
+  
+  labs(x = paste0("Probability Shift (β = ", beta, ")"), 
+       y = "Bin Mean Error (Log-Fold Change, 95% CI)",
+       colour = "Cell Type",
+       alpha = "Gene-Type Pairs per Bin") + 
+  theme_minimal() +
+  guides(
+    alpha = guide_legend(order = 1),
+    colour = guide_legend(order = 2)
+  ) + 
+  #scale_alpha_continuous(range = c(0.2, 1)) +
+  #guides(alpha = "none") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        strip.text = element_text(face = "bold", size = 11)) 
+
+plot_prob_t
+```

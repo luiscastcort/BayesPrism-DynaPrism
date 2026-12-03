@@ -51,7 +51,8 @@ state_collinearity <- function(phi, state_to_compartment,
                                method    = c("pearson", "spearman"),
                                transform = c("log", "none"),
                                genes = NULL, pseudocount = NULL,
-                               order_within = c("hclust", "collinearity", "input")) {
+                               order_within = c("hclust", "collinearity", "input"), 
+                               center_genes = TRUE) {
   
   method       <- match.arg(method)
   transform    <- match.arg(transform)
@@ -70,6 +71,8 @@ state_collinearity <- function(phi, state_to_compartment,
       pseudocount <- if (any(M == 0)) min(M[M > 0]) / 2 else 0
     M <- log10(M + pseudocount)
   }
+  
+  if (center_genes) M <- scale(M, center = TRUE, scale = FALSE)  # M is states x genes
   
   C <- cor(t(M), method = method)                          # states x states
   states <- rownames(C)
@@ -90,13 +93,36 @@ state_collinearity <- function(phi, state_to_compartment,
     if (!length(others)) NA_real_ else mean(C[s, others])
   }, numeric(1))
   
+  # nearest-neighbour collinearity: the single closest state (identifiability is
+  # a pairwise property, so the max off-diagonal correlation and its partner are
+  # what set the redistribution channel, more than the mean does).
+  C0 <- C; diag(C0) <- NA_real_
+  nn_corr    <- apply(C0, 1, max, na.rm = TRUE)
+  nn_partner <- states[apply(C0, 1, which.max)]
+  nn_same    <- comp[nn_partner] == comp[states]
+  
+  # nearest neighbour restricted to the same compartment (the within-block twin)
+  nn_within <- lapply(states, function(s) {
+    mates <- setdiff(states[comp == comp[[s]]], s)
+    if (!length(mates)) return(list(corr = NA_real_, partner = NA_character_))
+    v <- C[s, mates]
+    list(corr = max(v), partner = mates[which.max(v)])
+  })
+  nn_within_corr    <- vapply(nn_within, `[[`, numeric(1),   "corr")
+  nn_within_partner <- vapply(nn_within, `[[`, character(1), "partner")
+  
   summary <- data.frame(
-    state        = states,
-    compartment  = factor(unname(comp), levels = compartment_levels),
-    within_mean  = unname(within_mean),
-    between_mean = unname(between_mean),
-    contrast     = unname(within_mean - between_mean),
-    stringsAsFactors = FALSE
+    state             = states,
+    compartment       = factor(unname(comp), levels = compartment_levels),
+    within_mean       = unname(within_mean),
+    between_mean      = unname(between_mean),
+    contrast          = unname(within_mean - between_mean),
+    nn_corr           = unname(nn_corr),
+    nn_partner        = unname(nn_partner),
+    nn_same_comp      = unname(nn_same),
+    nn_within_corr    = unname(nn_within_corr),
+    nn_within_partner = unname(nn_within_partner),
+    stringsAsFactors  = FALSE
   )
   
   # ---- ordering for the heatmap: by compartment, then within-block ----
@@ -180,31 +206,40 @@ plot_collinearity_heatmap <- function(collin, compartment_colors = NULL,
 # Centrality: per-state mean within-compartment collinearity (the key test)
 # ------------------------------------------------------------------------------
 
-#' Ranked within-compartment collinearity per state, faceted by compartment.
-#' Mass-absorbing states passed to `highlight` are marked; the hypothesis is
-#' that they sit at the top of their compartment.
+#' Ranked collinearity per state, faceted by compartment.  `stat` chooses the
+#' plotted quantity: "within_mean" (mean to compartment-mates, default),
+#' "nn_corr" (nearest-neighbour, any state), "nn_within_corr" (nearest mate), or
+#' "contrast" (within - between).  Mass-absorbing states in `highlight` are marked.
 plot_collinearity_centrality <- function(collin, highlight = character(0),
                                          compartment_colors = NULL,
+                                         stat = c("within_mean", "nn_corr",
+                                                  "nn_within_corr", "contrast"),
                                          title = "Within-compartment collinearity centrality",
                                          subtitle = NULL) {
+  stat <- match.arg(stat)
   df <- collin$summary
+  df$stat_val <- df[[stat]]
+  
+  xlab <- c(within_mean    = "Mean within-compartment correlation",
+            nn_corr        = "Nearest-neighbour correlation (any state)",
+            nn_within_corr = "Nearest same-compartment correlation",
+            contrast       = "Within - between correlation")[[stat]]
   if (is.null(subtitle))
-    subtitle <- "Mean correlation to compartment-mates (self excluded); marked = mass-absorbing states"
+    subtitle <- "Marked = mass-absorbing states"
   
   df$is_hi <- df$state %in% highlight
-  # order states within each compartment by within_mean (desc)
-  df <- df[order(df$compartment, -df$within_mean), ]
+  # order states within each compartment by the chosen statistic (desc)
+  df <- df[order(df$compartment, -df$stat_val), ]
   df$state <- factor(df$state, levels = rev(unique(df$state)))
   
-  p <- ggplot(df, aes(within_mean, state)) +
-    geom_segment(aes(x = 0, xend = within_mean, yend = state,
+  p <- ggplot(df, aes(stat_val, state)) +
+    geom_segment(aes(x = 0, xend = stat_val, yend = state,
                      color = compartment), linewidth = 0.6, alpha = 0.5) +
     geom_point(aes(color = compartment, size = is_hi, shape = is_hi)) +
     facet_grid(compartment ~ ., scales = "free_y", space = "free_y") +
     scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.2), guide = "none") +
     scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 18), guide = "none") +
-    labs(title = title, subtitle = subtitle,
-         x = "Mean within-compartment correlation", y = NULL) +
+    labs(title = title, subtitle = subtitle, x = xlab, y = NULL) +
     theme_minimal(base_size = 10) +
     theme(legend.position = "none",
           strip.text.y = element_text(angle = 0, face = "bold"),

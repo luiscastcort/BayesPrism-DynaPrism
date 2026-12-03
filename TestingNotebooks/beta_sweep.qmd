@@ -1,0 +1,240 @@
+---
+title: "beta_sweep"
+format: html
+---
+
+# 0. Set-up
+
+Requires variables produced by `data_HuukiMyers.qmd`:
+`myPrism`, `blk`, `C_t_mtx`, `state_sample_counts`, `type_sample_counts`,
+`lib_t_frac` (for fraction metrics), `data_dir`, `ntfy_topic`.
+
+```{r}
+#| label: libraries
+library(snowfall)
+library(gplots)
+library(BiocParallel)
+library(scran)
+library(stats)
+library(utils)
+library(NMF)
+library(Matrix)
+library(data.table)
+library(digest)
+library(ggplot2)
+```
+
+```{r}
+#| label: bp-functions
+source("../BayesPrism/R/classes.R")
+source("../BayesPrism/R/new_prism.R")
+source("../BayesPrism/R/run_prism.R")
+source("../BayesPrism/R/run_gibbs.R")
+source("../BayesPrism/R/JointPost_functions.R")
+source("../BayesPrism/R/update_reference.R")
+source("../BayesPrism/R/optim_functions_MAP.R")
+```
+
+```{r}
+#| label: dp-functions
+source("../R/DynaPrism.R")
+source("../R/DynaPrism_instaprism.R")
+source("../R/eval_functions.R")
+source("../R/sweep_metrics.R")
+```
+
+---
+
+# 1. Omega
+
+```{r}
+#| label: load_regulatory_potential
+ligand_target_matrix <- readRDS(paste0(data_dir, "nichenetr.dat/ligand_target_matrix_nsga2r_final.rds"))
+lr_network            <- readRDS(paste0(data_dir, "nichenetr.dat/lr_network_human_21122021.rds"))
+```
+
+```{r}
+#| label: get_state_Omega
+source("../R/Omega_tensor.R")
+
+tryCatch({
+  Omega_s      <- build_Omega(phi                  = myPrism@phi_cellState@phi,
+                               ligand_target_matrix = ligand_target_matrix,
+                               C_input              = C_t_mtx,
+                               lr_network           = lr_network,
+                               mask_threshold       = 0,
+                               masking_type         = "soft")
+  omega_s_hash <- digest(Omega_s, algo = "xxhash64")
+  saveRDS(Omega_s, file = paste0(data_dir, "NotebookRData/Omega/Omega_s_", omega_s_hash, ".rds"))
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = "Saved Omega_s successfully",
+       add_headers(Title = "✅ R Process Success"))
+}, error = function(e) {
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = paste0("Getting Omega_s failed: ", e$message),
+       add_headers(Title = "❌ R Process ERROR", Priority = "high"))
+})
+```
+
+---
+
+# 2. Run DynaPrism (InstaPrism)
+
+```{r}
+#| label: beta-values
+beta_values <- c(0.7, 1.4)
+out_dir     <- paste0(data_dir, "NotebookRData/beta_sweep/")
+```
+
+```{r}
+#| label: run-sweep
+for (beta in beta_values) {
+  file_name <- paste0(out_dir, "ip_blk_beta_", sub("\\.", "p", beta), ".rds")
+  message("Starting process for beta = ", beta)
+
+  if (!file.exists(file_name)) {
+    tryCatch({
+      dp_res <- run.instaprism.Omega(
+        prism              = myPrism,
+        Omega              = Omega_s,
+        n.cores            = 10,
+        instaprism.control = list(beta = beta, compute.elbo = TRUE)
+      )
+      saveRDS(dp_res, file = file_name)
+      POST(paste0("https://ntfy.sh/", ntfy_topic),
+           body    = paste0("Saved ip_blk successfully for beta = ", beta, " ✅"),
+           add_headers(Title = "✅ R Process Success"))
+    }, error = function(e) {
+      POST(paste0("https://ntfy.sh/", ntfy_topic),
+           body    = paste0("Getting ip_res failed for beta = ", beta, ": ", e$message),
+           add_headers(Title = "❌ R Process ERROR", Priority = "high"))
+    })
+  }
+}
+```
+
+---
+
+# 3. One-time setup for evaluation
+
+```{r}
+#| label: sample-meta
+# Maps bulk sample IDs → biological sample + modality
+sample_meta <- as.data.table(as.data.frame(colData(blk)), keep.rownames = "blk_sample")
+sample_meta <- sample_meta[, .(blk_sample,
+                                sample       = Sample,
+                                library_prep,
+                                library_type)]
+setkey(sample_meta, blk_sample)
+```
+
+```{r}
+#| label: build-gt
+# Build ground-truth tensors following the NicheError.qmd pattern exactly.
+# gt$state$tensor : [Sample × Gene × CellState]  raw counts (for eval_CTSE)
+# gt$frac         : [Sample × CellType]           fractions  (for eval_frac)
+gt <- build_sweep_gt(
+  state_sample_counts = state_sample_counts,
+  type_sample_counts  = type_sample_counts,        # optional; remove if unavailable
+  #gt_frac_t           = lib_t_frac[["Ground Truth"]] # optional; remove if unavailable
+)
+
+cat("GT state tensor dims:", paste(dim(gt$state$tensor), collapse = " × "), "\n")
+if (!is.null(gt$frac))
+  cat("GT frac matrix dims:", paste(dim(gt$frac), collapse = " × "), "\n")
+```
+
+---
+
+# 4. Evaluate all beta values
+
+```{r}
+#| label: sweep-eval
+#
+# exp_metrics: any subset of c("ExpMAE", "ExpRMSE", "ExpSCorr", "ExpSpe", "CvSpe")
+#   CvSpe is expensive (O(G) covariance matrices) — add only if needed.
+#
+# frac_metrics: any subset of c("MAE", "SCorr", "CCorr", "MAECorr")
+#   Ignored when gt$frac is NULL.
+
+exp_metrics  <- c("ExpMAE", "ExpRMSE", "ExpSCorr", "ExpSpe")
+frac_metrics <- c("MAE", "SCorr")
+
+sweep_list <- vector("list", length(beta_values))
+
+for (i in seq_along(beta_values)) {
+  beta      <- beta_values[i]
+  file_name <- paste0(out_dir, "ip_res_beta_", sub("\\.", "p", beta), ".rds")
+  message("Evaluating beta = ", beta)
+
+  dp_res <- readRDS(file_name)
+
+  metrics_dt         <- compute_sweep_metrics(
+    dp_res       = dp_res,
+    gt           = gt,
+    sample_meta  = sample_meta,
+    exp_metrics  = exp_metrics,
+    frac_metrics = frac_metrics
+  )
+  metrics_dt[, beta := beta]
+  sweep_list[[i]] <- metrics_dt
+
+  rm(dp_res); gc()
+}
+
+sweep_dt <- rbindlist(sweep_list, fill = TRUE)
+```
+
+```{r}
+#| label: save-sweep
+saveRDS(sweep_dt, file = paste0(out_dir, "sweep_metrics.rds"))
+```
+
+---
+
+# 5. Plots
+
+```{r}
+#| label: plot-all-metrics
+# Plot all computed metrics together
+plot_beta_sweep(sweep_dt)
+```
+
+```{r}
+#| label: plot-expression-only
+# Expression metrics only
+plot_beta_sweep(sweep_dt,
+                metrics = exp_metrics)
+```
+
+```{r}
+#| label: plot-fraction-and-elbo
+# Fraction metrics + ELBO
+frac_col_names <- paste0("frac_", frac_metrics)
+plot_beta_sweep(sweep_dt,
+                metrics = c(frac_col_names, "mean_elbo"))
+```
+
+```{r}
+#| label: print-optima
+# Print the beta that minimises / maximises each metric per modality
+sweep_long <- melt(sweep_dt,
+                   id.vars       = c("beta", "library_prep", "library_type"),
+                   variable.name = "metric",
+                   value.name    = "value")
+
+# Lower-is-better metrics
+lower_metrics <- c("ExpMAE", "ExpRMSE", "frac_MAE", "frac_MAECorr")
+upper_metrics <- c("ExpSCorr", "ExpSpe", "CvSpe", "frac_SCorr", "frac_CCorr", "mean_elbo")
+
+optima_lower <- sweep_long[metric %in% lower_metrics,
+                             .SD[which.min(value)],
+                             by = .(library_prep, library_type, metric)]
+
+optima_upper <- sweep_long[metric %in% upper_metrics,
+                             .SD[which.max(value)],
+                             by = .(library_prep, library_type, metric)]
+
+optima <- rbind(optima_lower, optima_upper)
+print(optima[order(metric, library_prep, library_type)])
+```

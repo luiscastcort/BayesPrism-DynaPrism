@@ -308,6 +308,111 @@ true_cpm_mtx <- (true_exp_mtx/rowSums(true_exp_mtx)) * 1e4
 residual_mtx <- true_cpm_mtx[all_states, colnames(inf_cpm_mtx)] - inf_cpm_mtx[all_states, ]
 ```
 
+## 4.1 Correltion with regulatory presure
+
+```{r}
+agg_regulatory_pressure <- rowSums(ligand_target_matrix)
+
+results_list <- list()
+common_genes <- intersect(colnames(residual_mtx), names(agg_regulatory_pressure))
+
+for(type in names(bp_res@prism@map)){
+  for (state in bp_res@prism@map[[type]]){
+    
+    # Check if state exists in the matrix and has non-NA data
+    if (state %in% rownames(residual_mtx) && sum(!is.na(residual_mtx[state, ])) != 0) {
+      # Filter to expressed genes per cell type
+      expressed_genes <- intersect(common_genes, colnames(true_cpm_mtx)[true_cpm_mtx[state, ] >= quantile(true_cpm_mtx[state,], 0.1)])
+      
+      tmp <- data.table(
+        type = type,
+        state = state,
+        gene = expressed_genes,
+        regulatory_pressure = agg_regulatory_pressure[expressed_genes],
+        residual = as.numeric(residual_mtx[state, expressed_genes]),
+        stringsAsFactors = FALSE
+      )
+      
+      results_list[[length(results_list) + 1]] <- tmp
+    }
+  }
+}
+
+aggregated_df <- do.call(rbind, results_list)
+```
+
+```{r}
+#| label: plot_df
+types_to_plot <- c(
+  "Astro", 
+  "EndoMural", 
+  "Micro", 
+  "Oligo", 
+  "OPC", 
+  "Inhib",
+  "Excit"
+  )
+#types_to_plot <- c("Excit")
+#states_to_plot <- c("Excit_09", "Excit_05", "Excit_10")
+
+plot_df <- aggregated_df[aggregated_df$type %in% types_to_plot 
+                         #& aggregated_df$residual != 0
+                         , ]
+#plot_df$residual <- abs(plot_df$residual)
+#plot_df$gene_pressure <- abs(plot_df$gene_pressure)
+#plot_df$weighted_gene_pressure <- abs(plot_df$weighted_gene_pressure)
+
+cor.test((plot_df$residual), plot_df$regulatory_pressure, method="spearman")
+
+plot_df <- plot_df[(regulatory_pressure) < quantile(regulatory_pressure, 0.99)
+                   & (regulatory_pressure) > quantile(regulatory_pressure, 0.01)
+                   #& plot_df$residual < quantile(plot_df$residual, 0.95)
+                   #& plot_df$residual > quantile(plot_df$residual, 0.05)
+                   , ]
+
+# test
+plot_df$test <- sample(plot_df$regulatory_pressure)
+
+# DIRECTIONALITY
+plot_df$residual <- abs(plot_df$residual)
+#plot_df$gene_pressure <- abs(plot_df$gene_pressure)
+#plot_df$weighted_gene_pressure <- abs(plot_df$weighted_gene_pressure)
+#directional_mask <- plot_df$residual/abs(plot_df$residual)
+#plot_df$gene_pressure <- plot_df$gene_pressure * directional_mask
+#plot_df$weighted_gene_pressure <- plot_df$weighted_gene_pressure * directional_mask
+#lot_df$test <- plot_df$test * directional_mask
+
+cor.test((plot_df$residual), plot_df$regulatory_pressure, method="spearman")
+```
+
+```{r}
+ggside(plot_df, mapping = aes(regulatory_pressure, (residual), colour = type)) -
+  scheme_theme(theme_bw()) +
+  layout_theme(panel.border = element_blank()) +
+  geom_point(size = 1) +
+  scale_color_manual(values = type_colors) +
+  geom_smooth(method = "lm", color = "darkgray") +
+  labs(x = "Aggregated NicheNet Regulatory Potential", y = "AbsError") + 
+  # Bar plot
+  anno_top(size = 1) +
+  ggalign() +
+  stat_summary_bin(
+    mapping = aes(x = regulatory_pressure, y = (residual), fill = after_stat(count)),
+    bins = 30,
+    geom = "bar",
+    fun.data = function(x) {
+      data.frame(
+        y = mean(x),
+        count = length(x)
+      )
+    }
+  ) +
+  scale_fill_gradient(low = "lightgrey", high = "#08306b", name = "Gene Count") +
+  labs(title = "Effect of NicheNet Regulatory Potential on BayesPrism Residuals", 
+       subtitle = paste0(lib_prep, "-", lib_type, " RNA-seq library"),
+       x = "Aggregated Regulatory Potential", y = "Mean AbsError")
+```
+
 # 5. Getting Omega Tensor
 
 ## 5.1 Getting average expression matrices
@@ -334,7 +439,7 @@ load(paste0(data_dir, "NotebookRData/HuukiResiduals/", "avg_type_expr.rdata"))
 load(paste0(data_dir, "NotebookRData/HuukiResiduals/", "avg_state_expr.rdata"))
 ```
 
-## 5.2a Directionality
+## 5.2a Cis-Correlations Context Matrix
 
 Getting average expression per sample per cell type
 
@@ -599,7 +704,146 @@ norm_dir_mtx[which(is.na(norm_dir_mtx))] <- mean(norm_dir_mtx, na.rm=TRUE)
 cor_W_mtx <- norm_dir_mtx * W_matrix
 ```
 
-## 5.2b Context Matrix
+```{r}
+#| label: get_state_cis_cors
+tryCatch({
+  cCorr_s <- get_cis_correlations_parallel(expr_mat = state_sample_counts$logexpr, 
+                                           meta = state_sample_counts$meta, 
+                                           lig_genes = lig_genes, 
+                                           tar_genes = tar_genes, 
+                                           n_cores = 8, 
+                                           rho_threshold = 0)
+  saveRDS(cCorr_s, file=paste0(data_dir, "NotebookRData/HuukiResiduals/", "cCorr_s.rds"))
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = "Saved cCorr_s successfully ✅",
+       add_headers(Title = "R Process Success")
+       )
+}, error = function(e) {
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = paste0("Getting cCorr_s failed: ", e$message),
+       add_headers(Title = "R Process ERROR ❌", Priotity = "high")
+       )
+})
+```
+
+```{r}
+#| label: get_state_consensus
+tryCatch({
+  cConsensus_s <- compute_stouffer_consensus(cCorr_s)
+  saveRDS(cConsensus_s, file = paste0(data_dir, "NotebookRData/HuukiResiduals/", "cConsensus_s.rds"))
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = "Saved cConsensus_s successfully ✅",
+       add_headers(Title = "R Process Success")
+       )
+}, error = function(e) {
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = paste0("Getting cConsensus_s  failed: ", e$message),
+       add_headers(Title = "R Process ERROR ❌", Priotity = "high")
+       )
+})
+```
+
+```{r}
+cConsensus_s <- readRDS(paste0(data_dir, "NotebookRData/HuukiResiduals/", "cConsensus_s.rds"))
+```
+
+```{r}
+#corr_comparison <- merge(tConsensus_s, cConsensus_s, by = c("Ligand", "Gene"), suffixes = c("_t", "_c"))
+
+set.seed(111) # For reproducibility
+
+norm_constant_t <- quantile(abs(corr_comparison$StoufferZ_t), 0.95, na.rm = TRUE)
+norm_constant_c <- quantile(abs(corr_comparison$StoufferZ_c), 0.95, na.rm = TRUE)
+
+subset_ligands <- unique(corr_comparison$Ligand)
+
+subset_targets <- sample(unique(corr_comparison$Gene), 2000)
+
+plot_corrs <- corr_comparison[Ligand %in% subset_ligands & Gene %in% subset_targets
+                              #& sign(StoufferZ_t) != sign(StoufferZ_c)
+                                ]
+
+plot_corrs <- plot_corrs %>%
+  mutate(Consistency_Range_t = cut(Consistency_t, 
+                                 breaks = seq(0.5, 1.0, by = 0.5/7), 
+                                 include.lowest = TRUE))
+plot_corrs <- plot_corrs %>%
+  mutate(Consistency_Range_c = cut(Consistency_c, 
+                                 breaks = seq(0.5, 1.0, by = 0.5/7), 
+                                 include.lowest = TRUE))
+
+consistency_bins <- length(unique(plot_corrs$Consistency_Range_c))
+
+ggside(plot_corrs, mapping = aes(x = StoufferZ_t/norm_constant_t, y = StoufferZ_c/norm_constant_c, colour = Consistency_c, alpha = n_labels_c, size = n_labels_c)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray70") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "gray70") +
+  geom_point() +
+  scale_color_viridis_c(option = "turbo") +
+  scale_size_continuous(range = c(0.2, 2.5)) + 
+  scale_alpha_continuous(range = c(0.3, 0.8)) +
+  #scale_color_gradient(low = "grey", high = "darkgreen") +
+  labs(x = "Q0.95-Normalized Trans-Z", y = "Q0.95-Normalized Cis-Z") +
+  
+  anno_right(size = 0.3) +
+  ggalign() +
+  geom_density(aes(x = after_stat(density), y = StoufferZ_c/norm_constant_c, colour = Consistency_Range_c), 
+               position = "identity") + scale_color_manual(values = turbo(consistency_bins), guide = "none") +
+  
+  anno_top(size = 0.3) +
+  ggalign() +
+  geom_density(aes(x = StoufferZ_t, y = after_stat(density), colour = Consistency_Range_c), 
+               position = "identity") + scale_color_manual(values = turbo(consistency_bins), guide = "none")
+```
+
+```{r}
+stack_vertical() +
+  ggplot(corr_comparison) +
+  geom_density(mapping = aes(StoufferZ_c/norm_constant_c)) +
+  labs(x = "Q0.95-Normalized Cis-Z") +
+  
+  ggplot(corr_comparison) +
+  geom_density(mapping = aes(StoufferZ_t/norm_constant_t)) +
+  labs(x = "Q0.95-Normalized Trans-Z") &
+  xlim(-3, 3)
+```
+
+```{r}
+#| label: get_state_cC
+norm_factor <- quantile(abs(cConsensus_s$StoufferZ), 0.95, na.rm = TRUE)
+cConsensus_s[, Z_norm := StoufferZ / norm_factor]
+
+cC_s_tmp <- dcast(cConsensus_s, Ligand ~ Gene, value.var = "Z_norm", fill = 0)
+
+cC_s_mtx <- as.matrix(cC_s_tmp[, -1])
+rownames(cC_s_mtx) <- cC_s_tmp$Ligand
+
+rm(cC_s_tmp)
+```
+
+```{r}
+#| label: get_cOmega_s
+
+tryCatch({
+  cOmega_s <- build_Omega(phi = myPrism@phi_cellState@phi, 
+                         ligand_target_matrix = (ligand_target_matrix), 
+                         C_input = (cC_s_mtx), 
+                         lr_network = lr_network, 
+                         mask_threshold = 0.5, 
+                         masking_type = "soft")
+  saveRDS(cOmega_s, file=paste0(data_dir, "NotebookRData/HuukiResiduals/", "cOmega_s.rds"))
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = "Saved cOmega_s successfully ✅",
+       add_headers(Title = "R Process Success")
+       )
+}, error = function(e) {
+  POST(paste0("https://ntfy.sh/", ntfy_topic),
+       body = paste0("Getting cOmega_s failed: ", e$message),
+       add_headers(Title = "R Process ERROR ❌", Priotity = "high")
+       )
+})
+```
+
+## 5.2b Trans-Correlations Context Matrix
 
 ### 5.2b.1 State-level
 
@@ -730,7 +974,7 @@ ggside(subset_dt, mapping = aes(x = StoufferZ/norm_constant, y = AvgRho, colour 
 ```
 
 ```{r}
-#| label: get_state_C
+#| label: get_state_tC
 norm_factor <- quantile(abs(tConsensus_s$StoufferZ), 0.95, na.rm = TRUE)
 tConsensus_s[, Z_norm := StoufferZ / norm_factor]
 

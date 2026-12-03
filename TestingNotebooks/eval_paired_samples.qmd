@@ -1,0 +1,449 @@
+---
+title: "eval_paired_samples"
+format: html
+---
+
+```{r}
+#| label: lib_definition
+
+bp_res <- bp_blk
+dp_name <- paste0("DynaPrism (β = ", dp_res@control_param$sampling.control$beta, ")")
+
+lib_prep <- "Bulk"
+lib_type <- "polyA"
+
+blk_n_meta <- as.data.table(colData(blk)[,c("ref_sample", "blk_sample", "library_prep", "library_type")])
+
+blk_samples <- unique(blk_n_meta[library_type == lib_type & library_prep == lib_prep]$blk_sample)
+sce_samples <- unique(colData(sce)$ref_sample)
+```
+
+```{r}
+#| label: s_counts_definition
+gt_s_counts <- gt_s_counts[sce_samples, , all_states]
+
+bp_s_counts <- bp_res@posterior.initial.cellState@Z[blk_samples, , all_states]
+dimnames(bp_s_counts)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(bp_s_counts)[[1]]])
+
+dp_s_counts <- dp_res@posterior.initial.cellState@Z[blk_samples, , all_states]
+dimnames(dp_s_counts)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(dp_s_counts)[[1]]])
+```
+
+```{r}
+#| label: t_counts_definition
+
+gt_t_counts <- gt_t_counts[sce_samples, , all_types]
+
+bp_t_counts <- bp_res@posterior.initial.cellType@Z[blk_samples, , all_types]
+dimnames(bp_t_counts)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(bp_t_counts)[[1]]])
+
+dp_t_counts <- dp_res@posterior.initial.cellType@Z[blk_samples, , all_types]
+dimnames(dp_t_counts)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(dp_t_counts)[[1]]])
+```
+
+```{r}
+#| label: s_frac_definition
+
+cells_per_state <- table(colData(sce)$Sample, as.character(colData(sce)$deconv_state))[sce_samples, all_states]
+counts_per_state <- apply(gt_s_counts, c(1, 3), sum, na.rm = TRUE)[sce_samples, all_states]
+
+gt_s_frac <- as.table((cells_per_state/rowSums(cells_per_state)))
+#gt_s_frac <- as.table((counts_per_state/rowSums(counts_per_state)))
+
+bp_s_frac <- as.table(bp_res@posterior.initial.cellState@theta)[blk_samples, all_states]
+dimnames(bp_s_frac)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(bp_s_frac)[[1]]])
+
+dp_s_frac <- as.table(dp_res@posterior.initial.cellState@theta)[blk_samples, all_states]
+dimnames(dp_s_frac)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(dp_s_frac)[[1]]])
+```
+
+```{r}
+#| label: s_frac_definition
+
+cells_per_type <- table(colData(sce)$Sample, as.character(colData(sce)$deconv_type))[sce_samples, all_types]
+counts_per_type <- apply(gt_t_counts, c(1, 3), sum, na.rm = TRUE)[sce_samples, all_types]
+
+gt_t_frac <- as.table((cells_per_type/rowSums(cells_per_type)))
+#gt_t_frac <- as.table((counts_per_type/rowSums(counts_per_type)))
+
+bp_t_frac <- as.table(bp_res@posterior.initial.cellType@theta)[blk_samples, all_types]
+#bp_t_frac <- as.table(bp_res@posterior.theta_f@theta)[blk_samples, all_types]
+dimnames(bp_t_frac)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(bp_t_frac)[[1]]])
+
+dp_t_frac <- as.table(dp_res@posterior.initial.cellType@theta)[blk_samples, all_types]
+#dp_t_frac <- as.table(dp_res@posterior.theta_f@theta)[blk_samples, all_types]
+dimnames(dp_t_frac)[[1]] <- unname(setNames(blk_n_meta$ref_sample, blk_n_meta$blk_sample)[dimnames(dp_t_frac)[[1]]])
+```
+
+```{r}
+full_s_frac <- list(
+  as.data.table(gt_s_frac),
+  as.data.table(bp_s_frac),
+  as.data.table(dp_s_frac)
+)
+names(full_s_frac) <- c("Ground Truth", "BayesPrism", dp_name)
+full_s_frac <- rbindlist(full_s_frac, idcol = "source", use.names = TRUE)
+setnames(full_s_frac, c("source", "sample", "cell_state", "fraction"))
+full_s_frac[, pos := sub(".*_", "", sample)]
+full_s_frac[, sample := sub("_[^_]*$", "", sample)]
+```
+
+```{r}
+full_t_frac <- list(
+  as.data.table(gt_t_frac),
+  as.data.table(bp_t_frac),
+  as.data.table(dp_t_frac)
+)
+names(full_t_frac) <- c("Ground Truth", "BayesPrism", dp_name)
+full_t_frac <- rbindlist(full_t_frac, idcol = "source", use.names = TRUE)
+setnames(full_t_frac, c("source", "sample", "cell_type", "fraction"))
+full_t_frac[, pos := sub(".*_", "", sample)]
+full_t_frac[, sample := sub("_[^_]*$", "", sample)]
+```
+
+# Fraction Analysis
+
+# State Level
+
+```{r}
+#| label: frac_s_metrics
+source(here("R/eval_functions.R"))
+
+shared_samples <- intersect(rownames(gt_s_frac), rownames(bp_s_frac))
+
+sample_corrs <- sapply(shared_samples, function(n) {
+  cor(dp_s_frac[n, all_states], gt_s_frac[n, all_states], method = "spearman", use = "complete.obs")
+})
+write.table(data.frame(sample_corrs), "clipboard", sep="\t", row.names=TRUE, col.names=TRUE)
+
+state_corrs <- sapply(all_states, function(s) {
+  cor(dp_s_frac[shared_samples, s], gt_s_frac[shared_samples, s], method = "spearman", use = "complete.obs")
+})
+#write.table(data.frame(state_corrs), "clipboard", sep="\t", row.names=TRUE, col.names=TRUE)
+
+print("BayesPrism metrics (State-level)")
+eval_frac(bp_s_frac, gt_s_frac)
+print(paste0(dp_name, " metrics (State-level)"))
+eval_frac(dp_s_frac, gt_s_frac)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+# Replicate the order of `all_states`
+full_s_frac$cell_state <- factor(full_s_frac$cell_state, levels = all_states)
+
+# Make plot
+plot_frac_s <- ggplot(full_s_frac, mapping = aes(y = (fraction), x = source, fill = cell_state)) +
+  geom_col() +
+  scale_fill_manual(values = state_colors) +
+  facet_grid(sample ~ pos + source, scales = "free_x", space = "free_x") +
+  labs(title = "Estimated Cell State Proportions",
+       subtitle = paste0(lib_type, "-", lib_prep))
+
+suppressWarnings(print(plot_frac_s))
+```
+
+# Type Level
+
+```{r}
+shared_samples <- intersect(rownames(gt_t_frac), rownames(bp_t_frac))
+
+sample_corrs <- sapply(shared_samples, function(n) {
+  cor(dp_t_frac[n, all_types], gt_t_frac[n, all_types], method = "spearman", use = "complete.obs")
+})
+#write.table(data.frame(sample_corrs), "clipboard", sep="\t", row.names=TRUE, col.names=TRUE)
+
+type_corrs <- sapply(all_types, function(t) {
+  cor(dp_t_frac[shared_samples, t], gt_t_frac[shared_samples, t], method = "spearman", use = "complete.obs")
+})
+#write.table(data.frame(type_corrs), "clipboard", sep="\t", row.names=TRUE, col.names=TRUE)
+
+print("BayesPrism metrics (Type-level)")
+eval_frac(bp_t_frac, gt_t_frac)
+print(paste0(dp_name, " metrics (Type-level)"))
+eval_frac(dp_t_frac, gt_t_frac)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+# Replicate the order of `all_states`
+full_t_frac$cell_type <- factor(full_t_frac$cell_type, levels = all_types)
+
+# Make plot
+plot_frac_t <- ggplot(full_t_frac, mapping = aes(y = (fraction), x = source, fill = cell_type)) +
+  geom_col() +
+  scale_fill_manual(values = type_colors) +
+  facet_grid(sample ~ pos + source, scales = "free_x", space = "free_x") +
+  labs(title = "Estimated Cell Type Proportions",
+       subtitle = paste0(lib_type, "-", lib_prep))
+
+suppressWarnings(print(plot_frac_t))
+```
+
+# Compartment Level
+```{r}
+compartment_to_state <- list(
+    Neuronal_01     = c("Inhib_01", "Inhib_02", "Inhib_03", "Inhib_04", "Inhib_05", "Inhib_06", "Excit_11", "Excit_12"),
+    Neuronal_02     = c("Excit_01", "Excit_02", "Excit_03", "Excit_04", "Excit_05", "Excit_06", "Excit_07", "Excit_08"),
+    Neuronal_03     = c("Excit_09", "Excit_10", "Excit_13", "Excit_14", "Excit_15"),
+    NeuroimmuneVas  = c("Micro", "EndoMural_01", "EndoMural_02"),
+    Macroglial      = c("OPC", "Oligo_01", "Oligo_02", "Oligo_03", "Astro")
+)
+
+# compartment -> state (invert, mirrors your prior state_to_compartment build)
+state_to_compartment <- setNames(
+    rep(names(compartment_to_state), lengths(compartment_to_state)),
+    unlist(compartment_to_state, use.names = FALSE)
+)
+
+compartment_colors <- c("Neuronal_01" = "#6fa8dc", "Neuronal_02" = "#93c47d", "Neuronal_03" = "#38761d", "NeuroimmuneVas" = "#cc0000", "Macroglial" = "#f1c232ff")
+
+all_comps <- names(compartment_colors)
+all_states <- names(state_to_compartment)
+```
+
+```{r}
+aggregate_cell_fracs <- function(frac_mtx, map) {
+  # Initialize an empty list to store the summed columns
+  aggregated_list <- lapply(names(map), function(group_name) {
+    # Get the granular cell types belonging to this broader group
+    cols <- map[[group_name]]
+    
+    # Check which columns actually exist in the matrix to avoid errors
+    valid_cols <- intersect(cols, colnames(frac_mtx))
+    
+    if (length(valid_cols) == 0) {
+      stop(paste("None of the columns for group", group_name, "found in matrix."))
+    }
+    
+    # If there's only one column, extract it as a vector; otherwise, rowSums them
+    if (length(valid_cols) == 1) {
+      return(frac_mtx[, valid_cols])
+    } else {
+      return(rowSums(frac_mtx[, valid_cols, drop = FALSE]))
+    }
+  })
+  
+  # Name the list elements after the broader cell groups
+  names(aggregated_list) <- names(map)
+  
+  # Combine the list elements into a matrix (retaining row names)
+  agg_mtx <- do.call(cbind, aggregated_list)
+  rownames(agg_mtx) <- rownames(frac_mtx)
+  
+  return(as.table(agg_mtx))
+}
+```
+
+
+```{r}
+gt_c_frac <- aggregate_cell_fracs(gt_s_frac, compartment_to_state)
+bp_c_frac <- aggregate_cell_fracs(bp_s_frac, compartment_to_state)
+dp_c_frac <- aggregate_cell_fracs(dp_s_frac, compartment_to_state)
+```
+
+```{r}
+full_c_frac <- list(
+  as.data.table(gt_c_frac),
+  as.data.table(bp_c_frac),
+  as.data.table(dp_c_frac)
+)
+names(full_c_frac) <- c("Ground Truth", "BayesPrism", dp_name)
+full_c_frac <- rbindlist(full_c_frac, idcol = "source", use.names = TRUE)
+setnames(full_c_frac, c("source", "sample", "compartment", "fraction"))
+full_c_frac[, pos := sub(".*_", "", sample)]
+full_c_frac[, sample := sub("_[^_]*$", "", sample)]
+```
+
+```{r}
+shared_samples <- intersect(rownames(gt_c_frac), rownames(bp_c_frac))
+
+sample_corrs <- sapply(shared_samples, function(n) {
+  cor(dp_c_frac[n, all_comps], gt_c_frac[n, all_comps], method = "spearman", use = "complete.obs")
+})
+#write.table(data.frame(sample_corrs), "clipboard", sep="\t", row.names=TRUE, col.names=TRUE)
+
+comp_corrs <- sapply(all_comps, function(c) {
+  cor(dp_c_frac[shared_samples, c], gt_c_frac[shared_samples, c], method = "spearman", use = "complete.obs")
+})
+#write.table(data.frame(comp_corrs), "clipboard", sep="\t", row.names=TRUE, col.names=TRUE)
+print("BayesPrism metrics (Compartment-level)")
+eval_frac(bp_c_frac, gt_c_frac)
+print(paste0(dp_name, " metrics (Compartment-level)"))
+eval_frac(dp_c_frac, gt_c_frac)
+```
+
+```{r}
+#| fig-width: 12
+#| fig-height: 12
+# Replicate the order of `all_states`
+full_c_frac$compartment <- factor(full_c_frac$compartment, levels = names(compartment_colors))
+
+# Make plot
+plot_frac_c <- ggplot(full_c_frac, mapping = aes(y = (fraction), x = source, fill = compartment)) +
+  geom_col() +
+  scale_fill_manual(values = compartment_colors) +
+  facet_grid(sample ~ pos + source, scales = "free_x", space = "free_x") +
+  labs(title = "Estimated Cell State Proportions",
+       subtitle = paste0(lib_type, "-", lib_prep))
+
+suppressWarnings(print(plot_frac_c))
+```
+
+# Correlations
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+
+phi_s <- bp_res@prism@phi_cellState@phi
+
+phi <- as.matrix(phi_s)
+
+M <- log2(phi)
+#M <- scale(M, center=T, scale=F)
+
+cor_mat <- cor(t(M))
+
+Heatmap(
+  cor_mat,
+  
+  clustering_distance_rows = function(m) as.dist(sqrt(2 * (1 - cor_mat))),
+  clustering_method_rows = "ward.D2",
+  
+  clustering_distance_columns = function(m) as.dist(sqrt(2 * (1 - cor_mat))),
+  clustering_method_columns = "ward.D2",
+  
+  bottom_annotation = HeatmapAnnotation(
+    state = colnames(cor_mat), 
+    col = list(state = state_colors),
+    show_legend = FALSE
+  ),
+  right_annotation = rowAnnotation(
+    state = rownames(cor_mat), 
+    col = list(state = state_colors),
+    show_legend = FALSE
+  )
+)
+```
+
+
+# Gene signed errors
+```{r}
+#| fig-width: 8
+#| fig-height: 8
+norm_exp <- function(counts, norm_params = list()) {
+  if (is.null(norm_params$target_sum)){norm_params$target_sum <- 1e6}
+  if (is.null(norm_params$pseudo_count)){norm_params$pseudo_count <- 1}
+  if (is.null(norm_params$log_base)){norm_params$log_base <- exp(1)}
+  norm <- aperm(apply(counts, c(1, 3), function(x) {
+    log((x / sum(x, na.rm = TRUE)) * norm_params$target_sum + norm_params$pseudo_count, base = norm_params$log_base)
+  }), c(2, 1, 3))
+  norm[is.na(norm)] <- 0
+  return(norm)
+}
+
+gt_s_counts[is.na(gt_s_counts)] <- 0
+gt_s_norm <- norm_exp(gt_s_counts, list(log_base = 2))
+bp_s_norm <- norm_exp(bp_s_counts, list(log_base = 2))
+dp_s_norm <- norm_exp(dp_s_counts, list(log_base = 2))
+
+shared_samples <- intersect(dimnames(gt_s_counts)[[1]], dimnames(bp_s_counts)[[1]])
+shared_genes <- intersect(dimnames(gt_s_counts)[[2]], dimnames(bp_s_counts)[[2]])
+
+bp_s_error <- bp_s_norm[shared_samples, shared_genes, all_states] - gt_s_norm[shared_samples, shared_genes, all_states]
+dp_s_error <- dp_s_norm[shared_samples, shared_genes, all_states] - gt_s_norm[shared_samples, shared_genes, all_states]
+
+
+
+
+signed_exp_error <- function(dp_counts, bp_counts, true_counts, genes = NULL, norm_params = list(log_base = 2)){
+  shared_samples <- intersect(dimnames(bp_counts)[[1]], dimnames(true_counts)[[1]])
+  shared_samples <- intersect(dimnames(dp_counts)[[1]], shared_samples)
+  shared_genes <- intersect(dimnames(bp_counts)[[2]], dimnames(true_counts)[[2]])
+  shared_genes <- intersect(dimnames(dp_counts)[[2]], shared_genes)
+  shared_groups <- intersect(dimnames(bp_counts)[[3]], dimnames(true_counts)[[3]])
+  shared_groups <- intersect(dimnames(dp_counts)[[3]], shared_groups)
+  
+  if (length(shared_groups) == 0){
+    stop("No shared cell groups between inferred and true expression. Check array dimensions.")
+  } else if (length(shared_samples) == 0){
+    stop("No shared samples between inferred and true expression. Check array dimensions.")
+  } else if (length(shared_genes) == 0){
+    stop("No shared genes between inferred and true expression. Check array dimensions.")
+  }
+  
+  if (is.null(genes)){
+    genes <- shared_genes
+  }
+  
+  dp_norm <- norm_exp(dp_counts, norm_params)
+  bp_norm <- norm_exp(bp_counts, norm_params)
+  true_norm <- norm_exp(true_counts, norm_params)
+  
+  dp_error <- dp_norm - true_norm
+  bp_error <- bp_norm - true_norm
+}
+
+error_dt <- list(as.data.table(bp_s_error), as.data.table(dp_s_error))
+names(error_dt) <- c("BayesPrism", dp_name)
+error_dt <- rbindlist(error_dt, idcol = "method", use.names = TRUE)
+setnames(error_dt, c("method", "sample", "gene", "group", "error"))
+error_dt[, compartment := state_to_compartment[group]]
+
+dodge <- ggplot2::position_dodge(width = 0.6)
+method_color <- list("#999999", "#cc0000")
+names(method_color) <- c("BayesPrism", dp_name)
+
+genes <- "SSTR4"
+
+ggplot(error_dt[gene %in% genes], aes(error, group, color = method, group = method)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_point(position = dodge, alpha = 0.4) +
+  stat_summary(fun = mean, geom = "point", size = 2.6, position = dodge) +
+  facet_grid(compartment ~ ., scales = "free_y", space = "free_y") +
+  scale_color_manual(values = method_color) +
+  labs(
+    title = paste0("Per-state ", genes, " error"),
+    subtitle = paste0(lib_type, "-", lib_prep, " library"),
+    x = "log fold error",
+    y = NULL,
+    color = NULL
+  ) +
+  #theme_minimal() +
+  theme(legend.position = "top",
+        strip.text.y = element_text(angle = 0, face = "bold"),
+        panel.grid.minor = element_blank(),
+        panel.grid.major.y = element_blank()
+        ) 
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 2
+n <- "Br8325_mid"
+
+gene_distr <- data.table(
+  group = names(bp_res@prism@phi_cellState@phi[all_states, genes]),
+  phi = as.numeric(bp_res@prism@phi_cellState@phi[all_states, genes]),
+  bp_mu = as.numeric(bp_s_frac[n, all_states])
+)
+
+gene_distr$bp_prob <- (gene_distr$phi * gene_distr$bp_mu)/sum(gene_distr$phi * gene_distr$bp_mu)
+
+gene_distr$group <- factor(gene_distr$group, levels = gene_distr$group)
+
+ggplot(gene_distr, aes(x = group, y = bp_prob, fill = group)) +
+  geom_bar(stat = "identity", show.legend = FALSE) +
+  scale_fill_manual(values = state_colors) +
+  labs(title = paste0(genes, " read assignment probabilities"),
+       subtitle = paste0(n),
+       x = NULL) +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1), # Rotate labels to prevent overlap
+    panel.grid.major.x = element_blank()
+  )
+  
+```
+

@@ -51,6 +51,8 @@ source("../BayesPrism/R/optim_functions_MAP.R")
 source("../R/Omega_tensor.R")
 source("../R/eval_functions.R")
 source("../R/plot_functions.R")
+source("../R/DynaPrism.R")
+source("../R/DynaPrism_instaprism.R")
 ```
 
 ```{r}
@@ -139,7 +141,7 @@ state_colors <- unlist(lapply(names(type_to_state), function(ct) {
 #load(paste0(data_dir, "NotebookRData/DynaPrism/", "Omega.rdata"))
 #load(paste0(data_dir, "NotebookRData/DynaPrism/", "Weighted_Omega.rdata"))
 #tOmega_s <- readRDS(paste0(data_dir, "NotebookRData/HuukiResiduals/", "Omega_s.rds"))
-gene_pressure <- apply(Omega, c(2,3), sum)
+gene_pressure <- apply(Omega_s, c(2,3), sum)
 ```
 
 # 2. BayesPrism
@@ -593,7 +595,7 @@ run.gibbs.refPhi.ini.Omega <- function(gibbsSampler.obj,
 				                        phi = phi,
 				                        alpha = alpha, 
 				                        Omega = Omega,
-				                        alpha = alpha,
+				                        beta = beta,
 				                        gibbs.idx = gibbs.idx,
 				                        compute.elbo = compute.elbo)
 		}
@@ -904,21 +906,108 @@ type_marker_list <- lapply(type_markers, function(x) {
 
 ```{r}
 #| label: running_dynaprism
-beta <- 0.5
+beta <- 0
 
 tryCatch({
-  dp_res <- run.prism.Omega(prism = myPrism, Omega = Omega, n.cores=14, gibbs.control = c(beta = beta))
-  saveRDS(dp_res, file=paste0(data_dir, "NotebookRData/DynaPrism/", "dp_res_cBeta050.rds"))
+  dp_res <- run.prism.Omega(prism = myPrism, Omega = Omega_s, n.cores=14, gibbs.control = c(beta = beta))
+  saveRDS(dp_res, file=paste0(data_dir, "NotebookRData/DynaPrism/", "dp_res_newfunc.rds"))
   POST(paste0("https://ntfy.sh/", ntfy_topic),
-       body = "Saved dp_res successfully ✅",
-       add_headers(Title = "R Process Success")
+       body = "Saved dp_res successfully",
+       add_headers(Title = "✅ R Process Success")
        )
 }, error = function(e) {
   POST(paste0("https://ntfy.sh/", ntfy_topic),
        body = paste0("Getting dp_res failed: ", e$message),
-       add_headers(Title = "R Process ERROR ❌", Priotity = "high")
+       add_headers(Title = "❌ R Process ERROR", Priotity = "high")
        )
 })
+```
+
+```{r}
+#| label: dynaprism_beta_sweep
+# 1. Define the vector of Beta values you want to test
+#beta_values <- c(0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,  1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2, 2.5, 3, 3.5, 5) 
+#beta_values <- c(4, 4.5, 7.5, 10, 25, 50, 75, 100) 
+
+
+# 2. Loop through each beta value
+for (beta in beta_values) {
+  
+  # Optional: Print progress to the console
+  message(paste("Starting process for beta =", beta))
+  
+  tryCatch({
+    # Run the function with the current beta
+    dp_res <- run.prism.Omega(
+      prism = myPrism, 
+      Omega = Omega_s, 
+      n.cores = 10, 
+      gibbs.control = list(beta = beta)
+    )
+    
+    # Dynamically name the file based on the beta value
+    file_name <- paste0(data_dir, "NotebookRData/DynaPrism/", "dp_res_beta_", beta*10, ".rds")
+    saveRDS(dp_res, file = file_name)
+    
+    # Success notification (includes the specific beta value)
+    POST(paste0("https://ntfy.sh/", ntfy_topic),
+         body = paste0("Saved dp_res successfully for beta = ", beta, " ✅"),
+         add_headers(Title = "✅ R Process Success")
+    )
+    
+  }, error = function(e) {
+    # Error notification (includes the specific beta value)
+    POST(paste0("https://ntfy.sh/", ntfy_topic),
+         body = paste0("Getting dp_res failed for beta = ", beta, ": ", e$message),
+         add_headers(Title = "❌ R Process ERROR", Priority = "high") # Fixed typo 'Priotity' to 'Priority'
+    )
+  })
+}
+
+```
+
+```{r}
+#| label: instaprism_beta_sweep
+
+# 1. Define the vector of Beta values you want to test
+#beta_values <- c(0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9,  1, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2, 2.5, 3, 3.5, 4.5, 5, 7.5, 10, 25, 50, 75, 100) 
+beta_values <- seq(from = 0, to = 7.5, by = 0.5)
+
+# 2. Loop through each beta value
+for (beta in beta_values) {
+  file_name <- paste0(data_dir, "NotebookRData/DynaPrism/", "ip_res_beta_", beta*10, ".rds")
+  # Optional: Print progress to the console
+  message(paste("Starting process for beta =", beta))
+  if (!file.exists(file_name)){
+    tryCatch({
+      # Run the function with the current beta
+      dp_res <- run.instaprism.Omega(
+        prism = myPrism, 
+        Omega = Omega_s, 
+        n.cores = 10, 
+        instaprism.control = list(beta = beta, compute.elbo = TRUE)
+      )
+      
+      # Dynamically name the file based on the beta value
+      
+      saveRDS(dp_res, file = file_name)
+      
+      # Success notification (includes the specific beta value)
+      POST(paste0("https://ntfy.sh/", ntfy_topic),
+           body = paste0("Saved ip_res successfully for beta = ", beta, " ✅"),
+           add_headers(Title = "✅ R Process Success")
+      )
+      
+    }, error = function(e) {
+      # Error notification (includes the specific beta value)
+      POST(paste0("https://ntfy.sh/", ntfy_topic),
+           body = paste0("Getting ip_res failed for beta = ", beta, ": ", e$message),
+           add_headers(Title = "❌ R Process ERROR", Priority = "high") # Fixed typo 'Priotity' to 'Priority'
+      )
+    })
+  }
+}
+
 ```
 
 ```{r}
@@ -971,15 +1060,15 @@ load(paste0(data_dir, "NotebookRData/DynaPrism/", "bp_pseudobulk.rdata"))
 
 tryCatch({
   dp_pseudobulk <- run.prism.Omega(prism = pseudobulk_Prism, Omega = Omega, n.cores=14, gibbs.control = c(beta = beta))
-  saveRDS(dp_pseudobulk, file=paste0(data_dir, "NotebookRData/HuukiResiduals/", "dp_pseudobulk_cBeta050.rds"))
+  saveRDS(dp_pseudobulk, file=paste0(data_dir, "NotebookRData/DynaPrism/", "dp_pseudobulk_beta_5.rds"))
   POST(paste0("https://ntfy.sh/", ntfy_topic),
-       body = "Saved dp_pseudobulk successfully ✅",
-       add_headers(Title = "R Process Success")
+       body = "Saved dp_pseudobulk successfully",
+       add_headers(Title = "✅ R Process Success")
        )
 }, error = function(e) {
   POST(paste0("https://ntfy.sh/", ntfy_topic),
        body = paste0("Getting dp_pseudobulk failed: ", e$message),
-       add_headers(Title = "R Process ERROR ❌", Priotity = "high")
+       add_headers(Title = "❌ R Process ERROR", Priotity = "high")
        )
 })
 ```
@@ -995,7 +1084,8 @@ dp_pseudobulk <- readRDS(paste0(data_dir, "NotebookRData/HuukiResiduals/", "dp_p
 ## 5.1 Fraction estimations
 
 ```{r}
-dp_name <- paste0("cDynaPrism (β = ", dp_pseudobulk@control_param$gibbs.control$beta, ")")
+#dp_name <- paste0("cDynaPrism (β = ", dp_res@control_param$gibbs.control$beta, ")")
+dp_name <- paste0("cDynaPrism (β = ", dp_res@control_param$instaprism.control$beta, ")")
 ```
 
 ### 5.1.1 Cell-State
@@ -1017,7 +1107,7 @@ blk_n_meta <- as.data.frame(colData(blk)[,c("SAMPLE_ID", "Sample", "library_prep
 
 cells_per_state <- table(colData(sce)$Sample, colData(sce)$cellType_hc)
 
-lib_s_frac$`Ground Truth` <- as.table((cells_per_state/rowSums(cells_per_state))[,all_states])
+lib_s_frac$`Ground Truth` <- as.table((cells_per_state/rowSums(cells_per_state))[ , all_states])
 #lib_s_frac$`Ground Truth` <- as.table((counts_per_state/rowSums(counts_per_state))[, all_states])
 
 if (!"BayesPrism" %in% names(full_s_frac)){full_s_frac$BayesPrism <- as.table(bp_res@posterior.initial.cellState@theta)[rownames(blk_n_meta),all_states]}
@@ -1038,6 +1128,7 @@ rownames(lib_s_frac[[dp_name]]) <- blk_n_meta[rownames(blk_n_meta) %in% rownames
 
 lib_s_eval$BayesPrism <- eval_frac(lib_s_frac$BayesPrism, lib_s_frac$`Ground Truth`)
 lib_s_eval[[dp_name]] <- eval_frac(lib_s_frac[[dp_name]], lib_s_frac$`Ground Truth`)
+lib_s_eval
 ```
 
 ```{r}
@@ -1087,14 +1178,15 @@ rm(true_s_frac_df, bp_s_frac_df, dp_s_frac_df)
 
 ```{r}
 #| label: s_frac_plot
-
-ggplot(combined_s_df, mapping = aes(y = Fraction, x = library_prep, fill = cell_state)) +
+frac_s_example <- ggplot(combined_s_df, mapping = aes(y = Fraction, x = library_prep, fill = cell_state)) +
   geom_col() +
   #scale_fill_viridis_c(direction = 1, name = "sample per state") +
   scale_fill_manual(values = state_colors) +
   facet_grid(Sample ~ Source + library_type, scales = "free_x", space = "free_x") +
+  labs(title = "Estimated Cell State Proportions") +
   theme_minimal() + # Use a cleaner base theme
   theme(
+    legend.position = "bottom", legend.box = "vertical",
     # Remove y-axis text and ticks
     axis.text.y = element_blank(),
     axis.ticks.y = element_blank(),
@@ -1105,6 +1197,14 @@ ggplot(combined_s_df, mapping = aes(y = Fraction, x = library_prep, fill = cell_
     # Optional: adjust the spacing between facets
     panel.spacing = unit(0.1, "lines")
   )
+
+ggsave(
+    filename = "frac_s_example.svg", 
+    plot = frac_s_example, 
+    width = (5.85)*1.5, 
+    height = (6)*1.5, 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
 ```
 
 ### 5.1.2 Cell-Type
@@ -1144,6 +1244,7 @@ rownames(lib_t_frac$BayesPrism) <- blk_n_meta[rownames(blk_n_meta) %in% rownames
 
 lib_t_eval$BayesPrism <- eval_frac(lib_t_frac$BayesPrism, lib_t_frac$`Ground Truth`)
 lib_t_eval[[dp_name]] <- eval_frac(lib_t_frac[[dp_name]], lib_t_frac$`Ground Truth`)
+lib_t_eval
 ```
 
 ```{r}
@@ -1286,11 +1387,11 @@ saveRDS(lib_s_CTSE, file = paste0(data_dir, "NotebookRData/DynaPrism/", "lib_s_C
 
 ```{r}
 #| label: plot_CTSE_lib_s
-plot_dumbbellCTSE(lib_s_CTSE, modified = dp_name, original = "BayesPrism",
+plot_dumbbell_example <- plot_dumbbellCTSE(lib_s_CTSE, modified = dp_name, original = "BayesPrism",
                   subtitle = paste0(lib_prep, "-", lib_type, " RNA-seq library"),
                   group_colors = state_colors)
 
-plot_ExpSpe(lib_s_CTSE[[dp_name]], lib_s_CTSE$`BayesPrism`, gene_pressure, 
+plot_expspe_example <- plot_ExpSpe(lib_s_CTSE[[dp_name]], lib_s_CTSE$`BayesPrism`, gene_pressure, 
             title = "State-Level Expression Specificity",
             subtitle = paste0(dp_name, " on ", lib_prep, "-", lib_type, " RNA-seq library"),
             mod_name = dp_name, ori_name = "BayesPrism")
@@ -1300,6 +1401,24 @@ plot_DeltaCTSE(lib_s_CTSE[[dp_name]], lib_s_CTSE$BayesPrism,
                group_colors = state_colors, 
                mod_name = dp_name, ori_name = "BayesPrism")
 
+ggsave(
+    filename = "plot_dumbbell_example.svg", 
+    plot = plot_dumbbell_example, 
+    width = (11.7), 
+    height = (4.36), 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+
+ggsave(
+    filename = "plot_expspe_example.svg", 
+    plot = plot_expspe_example, 
+    width = (5.85)*0.8, 
+    height = (6)*0.8, 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+```
+
+```
 plot_DeltaCTSE(lib_s_CTSE[[dp_name]], lib_s_CTSE$`DynaPrism (β = 1)`, 
                subtitle = paste0(lib_prep, "-", lib_type, " RNA-seq library"),
                group_colors = state_colors, 
@@ -1485,6 +1604,8 @@ saveRDS(psb_s_frac, file = paste0(data_dir, "NotebookRData/DynaPrism/", "psb_s_f
 if (!"BayesPrism" %in% names(psb_s_eval)){psb_s_eval$BayesPrism <- eval_frac(psb_s_frac$BayesPrism, lib_t_frac$`Ground Truth`)}
 if (!dp_name %in% names(psb_s_eval)){psb_s_eval[[dp_name]] <- eval_frac(psb_s_frac[[dp_name]], lib_t_frac$`Ground Truth`)}
 saveRDS(psb_s_eval, file = paste0(data_dir, "NotebookRData/DynaPrism/", "psb_s_eval.rds"))
+
+psb_s_eval
 ```
 
 ```{r}
@@ -1511,7 +1632,7 @@ bp_psb_s_frac_df$Source <- "BayesPrism"
 dp_psb_s_frac_df$Source <- dp_name
 combined_psb_s_df <- rbind(bp_psb_s_frac_df, dp_psb_s_frac_df, true_s_frac_df[,c("Sample", "cell_state", "Fraction", "Source")])
 
-samples <- sort(as.character(unique(combined_psb_s_df$Sample)))#[c(5:8)]
+samples <- sort(as.character(unique(combined_psb_s_df$Sample)))[c(5:8)]
 combined_psb_s_df <- combined_psb_s_df[combined_psb_s_df$Sample %in% samples, ]
 
 rm(dp_psb_s_frac_df, bp_psb_s_frac_df, true_s_frac_df)
@@ -1554,7 +1675,7 @@ if (!"BayesPrism" %in% names(psb_t_eval)){psb_t_eval$BayesPrism <- eval_frac(psb
 
 if (!dp_name %in% names(psb_t_eval)){psb_t_eval[[dp_name]] <- eval_frac(psb_t_frac[[dp_name]], lib_t_frac$`Ground Truth`)}
 
-saveRDS(psb_s_eval, file = paste0(data_dir, "NotebookRData/DynaPrism/", "psb_t_eval.rds"))
+saveRDS(psb_t_eval, file = paste0(data_dir, "NotebookRData/DynaPrism/", "psb_t_eval.rds"))
 ```
 
 ```{r}
@@ -1582,7 +1703,7 @@ bp_psb_t_frac_df$Source <- "BayesPrism"
 dp_psb_t_frac_df$Source <- dp_name
 combined_psb_t_df <- rbind(bp_psb_t_frac_df, dp_psb_t_frac_df, true_t_frac_df[,c("Sample", "cell_type", "Fraction", "Source")])
 
-samples <- sort(as.character(unique(combined_psb_t_df$Sample)))#[c(5:8)]
+samples <- sort(as.character(unique(combined_psb_t_df$Sample)))[c(5:8)]
 combined_psb_t_df <- combined_psb_t_df[combined_psb_t_df$Sample %in% samples, ]
 
 rm(dp_psb_t_frac_df, bp_psb_t_frac_df, true_t_frac_df)
@@ -1644,7 +1765,7 @@ if (file.exists(paste0(data_dir, "NotebookRData/DynaPrism/", "psb_t_CTSE.rds")))
 #| label: psb_s_exp
 
 psb_X <- as.matrix(pseudobulk_Prism@mixture)
-psb_X_cpm <- sweep(X, 1, rowSums(X), "/") * 1e6
+psb_X_cpm <- sweep(psb_X, 1, rowSums(psb_X), "/") * 1e6
 if (!"Plain Bulk" %in% names(psb_s_exp)){
   G_names <- colnames(psb_X)
   N_names <- rownames(psb_X)
@@ -1795,3 +1916,329 @@ plot_DeltaCTSE(psb_t_CTSE[[dp_name]], psb_t_CTSE$`DynaPrism (β = 1)`,
                group_colors = type_colors, 
                mod_name = dp_name, ori_name = "DynaPrism (β = 1)")
 ```
+
+# Test
+
+```{r}
+dt_pseudo <- as.data.table(state_sample_counts$pseudoexp, keep.rownames = "gene")
+gt_csse <- melt(dt_pseudo, id.vars = "gene", variable.name = "combined", value.name = "counts")
+gt_csse[, c("sample", "cell_state") := tstrsplit(combined, ":::", fixed = TRUE)]
+gt_csse[, combined := NULL]
+setcolorder(gt_csse, c("sample", "cell_state", "gene", "counts"))
+
+# Calculate logCP10k by normalizing within each unique combination of sample and cell_state
+gt_csse[, logCP10k := {
+  s <- sum(counts, na.rm = TRUE)
+  if (s > 0) log1p((counts / s) * 1e4) else 0
+}, by = .(sample, cell_state)]
+
+rm(dt_pseudo)
+```
+
+```{r}
+bp_csse <- as.data.table(bp_res@posterior.initial.cellState@Z)
+colnames(bp_csse) <- c("blk_sample", "gene", "cell_state", "counts")
+bp_csse[, sample := colData(blk)[blk_sample, "Sample"]]
+bp_csse[, library_prep := colData(blk)[blk_sample, "library_prep"]]
+bp_csse[, library_type := colData(blk)[blk_sample, "library_type"]]
+setcolorder(bp_csse, c("blk_sample", "sample", "library_prep", "library_type", "cell_state", "gene", "counts"))
+
+bp_csse[, logCP10k := {
+  s <- sum(counts, na.rm = TRUE)
+  if (s > 0) log1p((counts / s) * 1e4) else 0
+}, by = .(blk_sample, cell_state)]
+```
+
+```{r}
+dp_csse <- as.data.table(dp_res@posterior.initial.cellState@Z)
+colnames(dp_csse) <- c("blk_sample", "gene", "cell_state", "counts")
+dp_csse[, sample := colData(blk)[blk_sample, "Sample"]]
+dp_csse[, library_prep := colData(blk)[blk_sample, "library_prep"]]
+dp_csse[, library_type := colData(blk)[blk_sample, "library_type"]]
+setcolorder(dp_csse, c("blk_sample", "sample", "library_prep", "library_type", "cell_state", "gene", "counts"))
+
+dp_csse[, logCP10k := {
+  s <- sum(counts, na.rm = TRUE)
+  if (s > 0) log1p((counts / s) * 1e4) else 0
+}, by = .(blk_sample, cell_state)]
+```
+
+```{r}
+merged <- merge(
+  bp_csse[, .(sample, library_prep, library_type, cell_state, gene, logCP10k)],
+  dp_csse[, .(sample, library_prep, library_type, cell_state, gene, logCP10k)],
+  by = c("sample", "library_prep", "library_type", "cell_state", "gene"),
+  suffixes = c("_bp", "_dp")
+)
+
+merged <- merge(
+  gt_csse[, .(sample, cell_state, gene, logCP10k)],
+  merged[, .(sample, library_prep, library_type, cell_state, gene, logCP10k_bp, logCP10k_dp)],
+  by = c("sample", "cell_state", "gene"),
+  suffixes = c("_gt", "_bp")
+)
+setcolorder(merged, c("sample", "library_prep", "library_type", "cell_state", "gene", "logCP10k", "logCP10k_bp", "logCP10k_dp"))
+
+mae_results <- merged[, .(
+  mae_bp = mean(abs(logCP10k_bp - logCP10k), na.rm = TRUE),
+  mae_dp = mean(abs(logCP10k_dp - logCP10k), na.rm = TRUE)
+  #,  n_observations = .N
+), by = .(library_prep, library_type)]
+
+mae_results[ , delta := mae_dp - mae_bp]
+```
+
+```{r}
+beta_list <- list()
+
+#mae_results <- merged[, .(
+#    mae_bp = mean(abs(logCP10k_bp - logCP10k), na.rm = TRUE)
+    #,  n_observations = .N
+#  ), by = .(library_prep, library_type)]
+#mae_results[ , beta := 0]
+#beta_list[[length(beta_list) + 1]] <- mae_results
+
+for (beta in beta_values){
+  file_name <- paste0(data_dir, "NotebookRData/DynaPrism/", "ip_res_beta_", beta*10, ".rds")
+  dp_res <- readRDS(file_name)
+  
+  dp_csse <- as.data.table(dp_res@posterior.initial.cellState@Z)
+  colnames(dp_csse) <- c("blk_sample", "gene", "cell_state", "counts")
+  dp_csse[, sample := colData(blk)[blk_sample, "Sample"]]
+  dp_csse[, library_prep := colData(blk)[blk_sample, "library_prep"]]
+  dp_csse[, library_type := colData(blk)[blk_sample, "library_type"]]
+  setcolorder(dp_csse, c("blk_sample", "sample", "library_prep", "library_type", "cell_state", "gene", "counts"))
+  
+  dp_csse[, logCP10k := {
+    s <- sum(counts, na.rm = TRUE)
+    if (s > 0) log1p((counts / s) * 1e4) else 0
+  }, by = .(blk_sample, cell_state)]
+  
+  merged <- merge(
+    gt_csse[, .(sample, cell_state, gene, logCP10k)],
+    dp_csse[, .(sample, library_prep, library_type, cell_state, gene, logCP10k)],
+    by = c("sample", "cell_state", "gene"),
+    suffixes = c("_gt", "_dp")
+  )
+  setcolorder(merged, c("sample", "library_prep", "library_type", "cell_state", "gene", "logCP10k_gt", "logCP10k_dp"))
+  
+  mae_results <- merged[, .(
+    mae_dp = mean(abs(logCP10k_dp - logCP10k_gt), na.rm = TRUE)
+    #,  n_observations = .N
+  ), by = .(library_prep, library_type)]
+  
+  mae_results[ , beta := beta]
+  
+  beta_list[[length(beta_list) + 1]] <- mae_results
+  message(paste0("Completed for beta = ", beta))
+}
+
+beta_sweep  <- rbindlist(beta_list)
+write.table(beta_sweep, "clipboard", sep="\t", row.names=FALSE)
+```
+
+```{r}
+# Suponiendo que tu dataset se llama 'datos'
+ggplot(beta_sweep, aes(x = beta, y = mae_dp, 
+                  color = interaction(library_type, library_prep), 
+                  group = interaction(library_type, library_prep))) +
+    geom_line(size = 1) +
+    geom_point() + # Opcional: para ver los puntos específicos de tus datos
+    labs(
+        x = "Beta",
+        y = "MAE",
+        color = "Library"
+    ) +
+    theme_minimal() + coord_cartesian(xlim = c(0, 7.5))
+```
+
+```{r}
+# ------------------------------------------------------------------------------
+# 0.  Verify ELBO slot name (run once interactively, not needed in production)
+# ------------------------------------------------------------------------------
+# tmp <- readRDS(paste0(data_dir, "NotebookRData/DynaPrism/ip_res_beta_0.rds"))
+# slotNames(tmp@posterior.initial.cellState)   # should include "constant"
+# str(tmp@posterior.initial.cellState@constant)  # named numeric, length = N_bulk
+ 
+ 
+# ------------------------------------------------------------------------------
+# 1.  One-time setup (run once before the loop)
+# ------------------------------------------------------------------------------
+ 
+# 1a. Sample metadata lookup table (blk_sample → sample / library_prep / library_type)
+sample_meta <- as.data.table(as.data.frame(colData(blk)), keep.rownames = "blk_sample")
+sample_meta <- sample_meta[, .(blk_sample,
+                                sample       = Sample,
+                                library_prep,
+                                library_type)]
+setkey(sample_meta, blk_sample)
+ 
+# 1b. Build gt logCP10k array: [sample × gene × cell_state]
+#     Uses fast 3-column matrix indexing — no dcast, no melt.
+gt_samples <- sort(unique(gt_csse$sample))
+gt_genes   <- sort(unique(gt_csse$gene))
+gt_states  <- sort(unique(gt_csse$cell_state))
+ 
+gt_arr <- array(
+  NA_real_,
+  dim      = c(length(gt_samples), length(gt_genes), length(gt_states)),
+  dimnames = list(gt_samples, gt_genes, gt_states)
+)
+ 
+# Vectorised population via linear index
+idx_s <- match(gt_csse$sample,      gt_samples)
+idx_g <- match(gt_csse$gene,        gt_genes)
+idx_k <- match(gt_csse$cell_state,  gt_states)
+gt_arr[cbind(idx_s, idx_g, idx_k)] <- gt_csse$logCP10k
+rm(idx_s, idx_g, idx_k)
+ 
+# 1c. Pre-identify shared genes and states (same across all beta runs)
+#     Do this after inspecting one result file; genes/states are fixed by myPrism.
+tmp_res   <- readRDS(paste0(data_dir, "NotebookRData/DynaPrism/ip_res_beta_0.rds"))
+Z_tmp     <- tmp_res@posterior.initial.cellState@Z
+ref_genes  <- dimnames(Z_tmp)[[2]]   # gene dimension of Z
+ref_states <- dimnames(Z_tmp)[[3]]   # cell-state dimension of Z
+rm(Z_tmp, tmp_res)
+ 
+shared_genes  <- intersect(ref_genes,  gt_genes)
+shared_states <- intersect(ref_states, gt_states)
+cat(length(shared_genes), "shared genes,", length(shared_states), "shared states\n")
+ 
+# Subset gt_arr once to the shared dimensions
+gt_arr_shared <- gt_arr[, shared_genes, shared_states, drop = FALSE]
+rm(gt_arr)
+```
+
+```{r}
+# ------------------------------------------------------------------------------
+# 2.  Optimised beta sweep loop
+# ------------------------------------------------------------------------------
+ 
+beta_list <- vector("list", length(beta_values))
+elbo_list <- vector("list", length(beta_values))
+ 
+for (i in seq_along(beta_values)) {
+  beta <- beta_values[i]
+  message("Processing beta = ", beta)
+ 
+  file_name <- paste0(data_dir, "NotebookRData/DynaPrism/ip_res_beta_", sub("\\.", "p", beta), ".rds")
+  dp_res    <- readRDS(file_name)
+ 
+  # --- 2a. Vectorised logCP10k on the Z array [N_bulk × G × K] ---------------
+  Z_arr <- dp_res@posterior.initial.cellState@Z          # [N × G × K]
+ 
+  # Sum over gene dimension (dim 2) → [N × K] totals per (bulk sample, cell state)
+  totals_nk <- apply(Z_arr, c(1L, 3L), sum)
+  totals_nk[totals_nk < 1e-9] <- 1                       # guard against zero
+ 
+  # Vectorised: log1p( (Z / total) * 1e4 ) broadcast over gene dimension
+  lcp_arr <- log1p(sweep(Z_arr, c(1L, 3L), totals_nk, "/") * 1e4)   # [N × G × K]
+  rm(Z_arr, totals_nk)
+ 
+  # Subset to shared genes and states
+  lcp_shared <- lcp_arr[, shared_genes, shared_states, drop = FALSE]  # [N × Gs × Ks]
+  rm(lcp_arr)
+ 
+  # --- 2b. Per-bulk-sample MAE against gt (pure array arithmetic) -------------
+  blk_samples  <- dimnames(lcp_shared)[[1]]
+  gt_dim1      <- dimnames(gt_arr_shared)[[1]]   # biological sample names in gt
+ 
+  mae_per_sample <- vapply(blk_samples, function(n) {
+    s   <- sample_meta[.(n), sample]             # biological sample for this bulk ID
+    idx <- match(s, gt_dim1)                     # integer position; NA if not found
+    if (length(idx) == 0L || is.na(idx)) {
+      warning("No gt match for bulk sample '", n, "' (sample='", s, "'). Returning NA.")
+      return(NA_real_)
+    }
+    diff <- lcp_shared[n, , ] - gt_arr_shared[idx, , ]
+    mean(abs(diff), na.rm = TRUE)
+  }, numeric(1L))
+ 
+  mae_dt <- data.table(blk_sample = blk_samples, mae = mae_per_sample)
+  mae_dt <- sample_meta[mae_dt, on = "blk_sample"]       # keyed join, O(log n)
+ 
+  mae_results      <- mae_dt[, .(mae_dp = mean(mae, na.rm = TRUE)),
+                               by = .(library_prep, library_type)]
+  mae_results[, beta := beta]
+  beta_list[[i]]   <- mae_results
+ 
+  # --- 2c. ELBO: one value per bulk sample ------------------------------------
+  #     @constant is a named numeric vector (name = blk_sample ID).
+  #     If compute.elbo was FALSE for some runs, all values will be 0 — safe.
+  gc_vec <- dp_res@posterior.initial.cellState@constant
+ 
+  elbo_dt <- data.table(blk_sample = names(gc_vec), elbo = as.numeric(gc_vec))
+  elbo_dt <- sample_meta[elbo_dt, on = "blk_sample"]
+ 
+  elbo_results      <- elbo_dt[, .(mean_elbo = mean(elbo, na.rm = TRUE)),
+                                 by = .(library_prep, library_type)]
+  elbo_results[, beta := beta]
+  elbo_list[[i]]    <- elbo_results
+ 
+  rm(dp_res, lcp_shared, mae_dt)#, elbo_dt)
+  gc()
+}
+ 
+beta_sweep <- rbindlist(beta_list)
+#elbo_sweep <- rbindlist(elbo_list)
+```
+
+```{r}
+# ------------------------------------------------------------------------------
+# 3.  Two-panel plot: MAE (top) + ELBO (bottom)
+# ------------------------------------------------------------------------------
+# ELBO values are negative log-likelihoods; higher (less negative) = better fit.
+# To make both panels "lower = worse, higher = better" at a glance, ELBO is
+# shown as-is (the reader sees it increasing = improving, like a likelihood).
+ 
+library_colors <- c(
+  "polyA.Bulk"          = "#E8735A",
+  "RiboZeroGold.Bulk"   = "#C8A951",
+  "polyA.Cyto"          = "#5BA15B",
+  "RiboZeroGold.Cyto"   = "#3EADAB",
+  "polyA.Nuc"           = "#7B9FC4",
+  "RiboZeroGold.Nuc"    = "#D47FBA"
+)
+ 
+# Combine into one long table for faceting
+mae_long  <- beta_sweep[, .(beta, library_prep, library_type,
+                              value  = mae_dp,
+                              metric = "Expression MAE (↓ better)")]
+ 
+elbo_long <- elbo_sweep[, .(beta, library_prep, library_type,
+                              value  = mean_elbo,
+                              metric = "ELBO (↑ better)")]
+ 
+# Only show ELBO panel if compute.elbo was TRUE (non-zero values exist)
+if (elbo_sweep[, any(mean_elbo != 0)]) {
+  plot_dt <- rbindlist(list(mae_long, elbo_long))
+} else {
+  message("ELBO values are all zero — was compute.elbo = TRUE?")
+  plot_dt <- mae_long
+}
+ 
+plot_dt[, Library := paste(library_type, library_prep, sep = ".")]
+plot_dt[, metric  := factor(metric, levels = c("Expression MAE (↓ better)",
+                                                 "ELBO (↑ better)"))]
+ 
+p <- ggplot(plot_dt,
+            aes(x     = beta,
+                y     = value,
+                color = Library,
+                group = Library)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = library_colors) +
+  facet_wrap(~ metric, ncol = 1, scales = "free_y") +
+  labs(x = "Beta", y = NULL, color = "Library") +
+  theme_minimal(base_size = 12) +
+  theme(
+    strip.text       = element_text(face = "bold"),
+    legend.position  = "right",
+    panel.grid.minor = element_blank()
+  )
+ 
+print(p)
+
+```
+

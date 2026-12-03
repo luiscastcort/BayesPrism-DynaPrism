@@ -1,0 +1,556 @@
+---
+title: "eval_deconv"
+format: html
+---
+
+# 0. Inputs
+Requires:
+- Running a dataset notebook `data_HuukiMyers.qmd`
+- `dp_res`: A Niche-Aware Deconvolution results object
+
+```{r}
+#| label: setup
+library(scales)
+library(tidyverse)
+
+source(here("R/eval_functions.R"))
+source(here("R/plot_functions.R"))
+```
+
+```{r}
+#| label: load_dp
+dp_res <- readRDS(here("data/runs/dp_blkHM_HMHM_ca8b979c82b5_b1p4.rds")) 
+bp_res <- readRDS(here("data/runs/bp_blkHM_HMHM_ca8b979c.rds"))
+```
+
+```{r}
+#| label: lib_definition
+lib_prep <- "Bulk"
+lib_type <- "polyA"
+```
+
+```{r}
+dp_name <- paste0("DynaPrism (β = ", dp_res@control_param$sampling.control$beta, ")")
+message(dp_name)
+```
+
+
+```{r}
+# Compartments defined by cell type (from the dendrogram in Fig. 1)
+compartment_to_type <- list(
+  Macroglial             = c("Oligo", "OPC", "Astro"),
+  `Neuroimmune-vascular` = c("EndoMural", "Micro"),
+  Neuronal               = c("Excit", "Inhib")
+)
+
+# state -> type  (invert type_to_state)
+state_to_type <- setNames(
+  rep(names(type_to_state), lengths(type_to_state)),
+  unlist(type_to_state, use.names = FALSE)
+)
+
+# type -> compartment  (invert compartment_to_type)
+type_to_compartment <- setNames(
+  rep(names(compartment_to_type), lengths(compartment_to_type)),
+  unlist(compartment_to_type, use.names = FALSE)
+)
+
+# state -> compartment  (compose)
+state_to_compartment <- setNames(type_to_compartment[state_to_type],
+                                 names(state_to_type))
+
+# convenience inverse: compartment -> states
+compartment_to_state <- split(
+  names(state_to_compartment),
+  factor(state_to_compartment, levels = names(compartment_to_type))
+)
+
+compartment_colors <- c("Neuronal" = "#6aa84f", "Neuroimmune-vascular" = "#cc0000", "Macroglial" = "#f1c232ff")
+```
+
+```{r}
+compartment_to_state <- list(
+    Neuronal_01     = c("Inhib_01", "Inhib_02", "Inhib_03", "Inhib_04", "Inhib_05", "Inhib_06", "Excit_11", "Excit_12"),
+    Neuronal_02     = c("Excit_01", "Excit_02", "Excit_03", "Excit_04", "Excit_05", "Excit_06", "Excit_07", "Excit_08"),
+    Neuronal_03     = c("Excit_09", "Excit_10", "Excit_13", "Excit_14", "Excit_15"),
+    NeuroimmuneVas  = c("Micro", "EndoMural_01", "EndoMural_02"),
+    Macroglial      = c("OPC", "Oligo_01", "Oligo_02", "Oligo_03", "Astro")
+)
+
+# compartment -> state (invert, mirrors your prior state_to_compartment build)
+state_to_compartment <- setNames(
+    rep(names(compartment_to_state), lengths(compartment_to_state)),
+    unlist(compartment_to_state, use.names = FALSE)
+)
+
+compartment_colors <- c("Neuronal_01" = "#6fa8dc", "Neuronal_02" = "#93c47d", "Neuronal_03" = "#38761d", "NeuroimmuneVas" = "#cc0000", "Macroglial" = "#f1c232ff")
+```
+
+
+# 1. Prepare 
+
+```{r}
+#| label: true_s_exp
+
+if (file.exists(here("data/NotebookRData/eval_deconv/lib_s_exp.rds"))){
+  lib_s_exp <- readRDS(here("data/NotebookRData/eval_deconv/lib_s_exp.rds"))
+} else {
+  lib_s_exp <- list()
+  lib_s_exp$`Ground Truth` <- gt_s_counts
+}
+
+counts_per_state <- apply(lib_s_exp$`Ground Truth`, c(1,3), sum)
+#true_s_frac <- as.table((counts_per_state/rowSums(counts_per_state))[, all_states])
+```
+
+```{r}
+#| label: state_markers
+library(BiocParallel)
+library(scran)
+
+if (file.exists(here("data/NotebookRData/eval_deconv/state_markers.rds"))){
+  state_markers <- readRDS(here("data/NotebookRData/eval_deconv/state_markers.rds"))
+} else {
+  bp_param <- SnowParam(workers = 14, type = "SOCK")
+  state_markers <- findMarkers(
+    sce, 
+    groups = sce$cellType_hc, 
+    block = sce$Sample,
+    test.type = "t",
+    direction = "up",
+    BPPARAM = bp_param
+    )
+  saveRDS(state_markers, file=here("data/NotebookRData/eval_deconv/state_markers.rds"))
+  rm(bp_param)
+}
+```
+
+```{r}
+#| label: filter_state_markers
+
+state_marker_list <- lapply(state_markers, function(x) {
+    # Filter by FDR and logFC thresholds
+    sub <- x[x$FDR < 0.05 & x$summary.logFC > 1, ]
+    
+    # Sort by the most specific (lowest FDR or highest logFC)
+    # Sorting by logFC is usually better for 'identity' markers
+    sub <- sub[order(sub$summary.logFC, decreasing = TRUE), ]
+    
+    # Take the top 50 (or fewer if less pass the filter)
+    top_genes <- head(rownames(sub), 50)
+    
+    return(top_genes)
+})
+```
+
+```{r}
+#| label: compartment_markers
+
+if (file.exists(here("data/NotebookRData/eval_deconv/compartment_markers.rds"))){
+  compartment_markers <- readRDS(here("data/NotebookRData/eval_deconv/compartment_markers.rds"))
+} else {
+  bp_param <- SnowParam(workers = 14, type = "SOCK")
+  compartment_markers <- findMarkers(
+    sce, 
+    groups = unname(state_to_compartment[as.character(sce$cellType_hc)]), 
+    block = sce$Sample,
+    test.type = "t",
+    direction = "up",
+    BPPARAM = bp_param
+    )
+  saveRDS(compartment_markers, file=here("data/NotebookRData/eval_deconv/compartment_markers.rds"))
+  rm(bp_param)
+}
+```
+
+```{r}
+blk_n_meta <- as.data.frame(colData(blk)[,c("SAMPLE_ID", "Sample", "library_prep", "library_type")])
+
+cells_per_state <- table(colData(sce)$Sample, colData(sce)$cellType_hc)
+```
+
+# Frac
+
+```{r}
+if (file.exists(here("data/NotebookRData/eval_deconv/full_s_frac.rds"))){
+  full_s_frac <- readRDS(here("data/NotebookRData/eval_deconv/full_s_frac.rds"))
+} else {
+  full_s_frac <- list()
+}
+
+lib_s_frac <- list()
+lib_s_eval <- list()
+```
+
+```{r}
+#| label: fracs
+lib_s_frac$`Ground Truth` <- as.table((cells_per_state/rowSums(cells_per_state))[,all_states])
+#lib_s_frac$`Ground Truth` <- as.table((counts_per_state/rowSums(counts_per_state))[, all_states])
+
+if (!"BayesPrism" %in% names(full_s_frac)){
+  full_s_frac$BayesPrism <- as.table(bp_res@posterior.initial.cellState@theta)[rownames(blk_n_meta),all_states]
+  saveRDS(full_s_frac, file = here("data/NotebookRData/DynaPrism/", "full_s_frac.rds"))
+  }
+
+if (!dp_name %in% names(full_s_frac)){
+  full_s_frac[[dp_name]] <- as.table(dp_res@posterior.initial.cellState@theta)[rownames(blk_n_meta),all_states]
+  saveRDS(full_s_frac, file = here("data/NotebookRData/DynaPrism/", "full_s_frac.rds"))
+  }
+
+lib_s_frac$BayesPrism <- (full_s_frac$BayesPrism[blk_n_meta$library_prep == lib_prep & blk_n_meta$library_type == lib_type,])
+rownames(lib_s_frac$BayesPrism) <- blk_n_meta[rownames(blk_n_meta) %in% rownames(lib_s_frac$BayesPrism),"Sample"]
+
+lib_s_frac[[dp_name]] <- (full_s_frac[[dp_name]][blk_n_meta$library_prep == lib_prep & blk_n_meta$library_type == lib_type,])
+rownames(lib_s_frac[[dp_name]]) <- blk_n_meta[rownames(blk_n_meta) %in% rownames(lib_s_frac[[dp_name]]),"Sample"]
+```
+
+```{r}
+#| label: eval_frac_s
+
+lib_s_eval$BayesPrism <- eval_frac(lib_s_frac$BayesPrism, lib_s_frac$`Ground Truth`)
+lib_s_eval[[dp_name]] <- eval_frac(lib_s_frac[[dp_name]], lib_s_frac$`Ground Truth`)
+lib_s_eval
+```
+
+## Plot
+
+```{r}
+#| label: s_frac_plot_data
+true_s_frac_df <- as.data.frame(lib_s_frac$`Ground Truth`)
+colnames(true_s_frac_df) <- c("Sample", "cell_state", "Fraction")
+true_s_frac_df$SAMPLE_ID <- NA
+true_s_frac_df$library_prep <- "Nuc"
+true_s_frac_df$library_type <- "polyA"
+true_s_frac_df$cell_state <- trimws(as.character(true_s_frac_df$cell_state))
+true_s_frac_df$cell_state <- factor(true_s_frac_df$cell_state, 
+                                    levels = sort(unique(true_s_frac_df$cell_state)))
+
+bp_s_frac_df <- as.data.frame(full_s_frac$BayesPrism)
+colnames(bp_s_frac_df) <- c("SAMPLE_ID", "cell_state", "Fraction")
+bp_s_frac_df <- merge(bp_s_frac_df, 
+                    blk_n_meta[, c("SAMPLE_ID", "Sample", "library_prep", "library_type")], 
+                    by = "SAMPLE_ID", 
+                    all.x = TRUE)
+bp_s_frac_df$cell_state <- trimws(as.character(bp_s_frac_df$cell_state))
+bp_s_frac_df$cell_state <- factor(bp_s_frac_df$cell_state,
+                                  levels = sort(unique(bp_s_frac_df$cell_state)))
+
+dp_s_frac_df <- as.data.frame(full_s_frac[[dp_name]])
+colnames(dp_s_frac_df) <- c("SAMPLE_ID", "cell_state", "Fraction")
+dp_s_frac_df <- merge(dp_s_frac_df, 
+                    blk_n_meta[, c("SAMPLE_ID", "Sample", "library_prep", "library_type")], 
+                    by = "SAMPLE_ID", 
+                    all.x = TRUE)
+dp_s_frac_df$cell_state <- trimws(as.character(dp_s_frac_df$cell_state))
+dp_s_frac_df$cell_state <- factor(dp_s_frac_df$cell_state,
+                                  levels = sort(unique(dp_s_frac_df$cell_state)))
+
+true_s_frac_df$Source <- "snRNA-seq"
+bp_s_frac_df$Source <- "BayesPrism"
+dp_s_frac_df$Source <- dp_name
+combined_s_df <- rbind(bp_s_frac_df, dp_s_frac_df, true_s_frac_df)
+
+samples <- sort(as.character(unique(combined_s_df$Sample)))[c(5:8)]
+samples <- samples[!(samples %in% c("Br2743_mid", "Br6432_mid"))]
+combined_s_df <- combined_s_df[combined_s_df$Sample %in% samples, ]
+
+counts_tab <- table(state_sample_counts$meta$Label)
+combined_s_df$n_samples <- as.numeric(counts_tab[match(combined_s_df$cell_state, names(counts_tab))])
+
+# Relevel the object that's actually plotted, not the frames already merged into it
+state_order <- names(state_to_compartment)
+combined_s_df$cell_state <- factor(trimws(as.character(combined_s_df$cell_state)),
+                                   levels = state_order)
+
+state_colors <- state_colors[state_order]
+
+rm(true_s_frac_df, bp_s_frac_df, dp_s_frac_df)
+```
+
+```{r}
+#| fig-width: 8.44
+#| fig-height: 6.34
+#| label: s_frac_plot
+plot_frac_s <- ggplot(combined_s_df, mapping = aes(y = Fraction, x = library_prep, fill = cell_state)) +
+  geom_col() +
+  #scale_fill_viridis_c(direction = 1, name = "sample per state") +
+  scale_fill_manual(values = state_colors) +
+  facet_grid(Sample ~ Source + library_type, scales = "free_x", space = "free_x") +
+  labs(title = "Estimated Cell State Proportions") +
+  theme_minimal() + # Use a cleaner base theme
+  theme(
+    legend.position = "right",# legend.box = "vertical",
+    # Remove y-axis text and ticks
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    # Rotate the Sample labels (strips) on the right to be horizontal
+    strip.text.y = element_text(angle = 0),
+    # Rotate x-axis labels if they start to overlap
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    # Optional: adjust the spacing between facets
+    panel.spacing = unit(0.1, "lines")
+  )
+
+ggsave(
+    filename = here("data/NotebookRData/eval_deconv/plot_frac_s.svg"), 
+    plot = plot_frac_s, 
+    width = (12), 
+    height = (12), 
+    units = "cm" # Can also use "cm", "mm", or "px"
+)
+
+plot_frac_s
+```
+
+```{r}
+#| fig-width: 7.62
+#| fig-height: 6.34
+# Map states -> compartments and aggregate fractions
+combined_c_df <- combined_s_df %>%
+    mutate(compartment = state_to_compartment[as.character(cell_state)]) %>%
+    group_by(Sample, Source, library_prep, library_type, n_samples = NA, compartment) %>%
+    summarise(Fraction = sum(Fraction), .groups = "drop") %>%
+    mutate(compartment = factor(compartment, levels = names(compartment_to_state)))
+
+# A 5-color palette, ordered to match compartment_to_state
+compartment_colors <- c("Neuronal_01" = "#6fa8dc", "Neuronal_02" = "#93c47d", "Neuronal_03" = "#38761d", "NeuroimmuneVas" = "#cc0000", "Macroglial" = "#f1c232ff")
+
+plot_frac_c <- ggplot(combined_c_df, aes(y = Fraction, x = library_prep, fill = compartment)) +
+    geom_col() +
+    scale_fill_manual(values = compartment_colors, name = "Compartment") +
+    facet_grid(Sample ~ Source + library_type, scales = "free_x", space = "free_x") +
+    labs(title = "Estimated Cell Compartment Proportions") +
+    theme_minimal() +
+    theme(
+        legend.position = "right",
+        axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        strip.text.y = element_text(angle = 0),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.spacing = unit(0.1, "lines")
+    )
+
+ggsave(
+    filename = here("data/NotebookRData/eval_deconv/plot_frac_c.svg"),
+    plot = plot_frac_c,
+    width = 12, height = 12, units = "cm"
+)
+
+plot_frac_c
+```
+
+
+
+```{r}
+compartment_frac_report(lib_s_frac, state_to_compartment, compartment_to_state)
+```
+
+
+```{r}
+plot_frac_s <- ggplot(combined_s_df, mapping = aes(y = Fraction, x = library_prep, fill = cell_state)) +
+  geom_col() +
+  scale_fill_manual(values = state_colors, name = "Cell\nState") +
+  facet_grid(Sample ~ Source + library_type, scales = "free_x", space = "free_x") +
+  labs(title = "Estimated Cell State Proportions") +
+  # 1. Lower the base_size to scale down all text elements proportionally
+  theme_minimal(base_size = 8) + 
+  # 2. Force the legend into 2 columns and shrink the colored keys
+  guides(fill = guide_legend(ncol = 10, 
+                             keywidth = unit(0.3, "cm"), 
+                             keyheight = unit(0.3, "cm"))) +
+  theme(
+    legend.position = "bottom", legend.box = "vertical",
+    # Shrink the legend text explicitly
+    legend.text = element_text(size = 5),
+    legend.title = element_text(size = 6),
+    # Reduce the margin around the legend to save space
+    legend.margin = margin(t = 0, r = 0, b = 0, l = 0),
+    
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    
+    # 3. Shrink the top facet labels to prevent clipping/overlap
+    strip.text.x = element_text(size = 5.5, margin = margin(b = 2, t = 2)),
+    strip.text.y = element_text(angle = 270, size = 6.5),
+    
+    axis.text.x = element_text(angle = 45, hjust = 1, size = 6),
+    
+    panel.spacing = unit(0.1, "lines"),
+    
+    # 4. Add slight padding to the overall plot margin so edge text isn't cut off
+    plot.margin = margin(t = 5, r = 2, b = 2, l = 2) 
+  )
+
+ggsave(
+    filename = here("data/NotebookRData/eval_deconv/plot_frac_s.svg"), 
+    plot = plot_frac_s, 
+    width = 8*1.75, 
+    height = 20*1.75, 
+    units = "cm"
+)
+```
+
+
+# CTSE
+
+```{r}
+#| label: eval_CTSE_s_initialization
+
+if (file.exists(here("data/NotebookRData/eval_deconv/full_s_exp.rds"))){
+  full_s_exp <- readRDS(here("data/NotebookRData/eval_deconv/full_s_exp.rds"))
+} else {
+  full_s_exp <- list()
+}
+
+if (file.exists(here("data/NotebookRData/eval_deconv/eval_CTSE_s.rds"))){
+  eval_CTSE_s <- readRDS(here("data/NotebookRData/eval_deconv/eval_CTSE_s.rds"))
+} else {
+  eval_CTSE_s <- list()
+}
+```
+
+```{r}
+#| label: full_s_exp
+
+X <- as.matrix(myPrism@mixture)
+X_cpm <- sweep(X, 1, rowSums(X), "/") * 1e6
+if (!"Plain Bulk" %in% names(full_s_exp)){
+  
+  G_names <- colnames(X)
+  N_names <- rownames(X)
+  K_names <- all_states
+  
+  full_s_exp$`Plain Bulk` <- array(NA, 
+                        dim = c(length(N_names), length(G_names), length(K_names)),
+                        dimnames = list(N_names, G_names, K_names))
+  
+  for(k in K_names) {
+    full_s_exp$`Plain Bulk`[,,k] <- X
+  }
+  
+  rm(G_names, N_names, K_names)
+  saveRDS(full_s_exp, file = here("data/NotebookRData/eval_deconv/full_s_exp.rds"))
+}
+
+if (!"BayesPrism" %in% names(full_s_exp)){
+  full_s_exp$BayesPrism <- bp_res@posterior.initial.cellState@Z
+  saveRDS(full_s_exp, file = here("data/NotebookRData/eval_deconv/full_s_exp.rds"))
+  }
+
+if (!dp_name %in% names(full_s_exp)){
+  full_s_exp[[dp_name]] <- dp_res@posterior.initial.cellState@Z
+  saveRDS(full_s_exp, file = here("data/NotebookRData/eval_deconv/full_s_exp.rds"))
+  }
+
+
+```
+
+```{r}
+#| label: subset_lib_s_exp
+
+lib_s_exp$`Plain Bulk` <- full_s_exp$`Plain Bulk`[blk_n_meta$library_prep == lib_prep & blk_n_meta$library_type == lib_type, , ]
+dimnames(lib_s_exp$`Plain Bulk`)[[1]] <- blk_n_meta[rownames(blk_n_meta) %in% dimnames(lib_s_exp$`Plain Bulk`)[[1]],"Sample"]
+
+lib_s_exp$BayesPrism <- full_s_exp$BayesPrism[blk_n_meta$library_prep == lib_prep & blk_n_meta$library_type == lib_type, , ]
+dimnames(lib_s_exp$BayesPrism)[[1]] <- blk_n_meta[rownames(blk_n_meta) %in% dimnames(lib_s_exp$BayesPrism)[[1]],"Sample"]
+
+lib_s_exp[[dp_name]] <- full_s_exp[[dp_name]][blk_n_meta$library_prep == lib_prep & blk_n_meta$library_type == lib_type, , ]
+dimnames(lib_s_exp[[dp_name]])[[1]] <- blk_n_meta[rownames(blk_n_meta) %in% dimnames(lib_s_exp[[dp_name]])[[1]],"Sample"]
+```
+
+```{r}
+#| label: eval_eval_CTSE_s
+
+if ((!"Plain Bulk" %in% names(eval_CTSE_s)) & ("Plain Bulk" %in% names(lib_s_exp))){eval_CTSE_s$`Plain Bulk` <- eval_CTSE(lib_s_exp$`Plain Bulk`, lib_s_exp$`Ground Truth`, markers_list = state_marker_list)}
+
+if ((!dp_name %in% names(eval_CTSE_s)) & (dp_name %in% names(lib_s_exp))){eval_CTSE_s[[dp_name]] <- eval_CTSE(lib_s_exp[[dp_name]], lib_s_exp$`Ground Truth`, markers_list = state_marker_list)}
+
+
+if ((!"BayesPrism" %in% names(eval_CTSE_s)) & ("BayesPrism" %in% names(lib_s_exp))){eval_CTSE_s$`BayesPrism` <- eval_CTSE(lib_s_exp$BayesPrism, lib_s_exp$`Ground Truth`, markers_list = state_marker_list)}
+
+if ((!"Ground Truth" %in% names(eval_CTSE_s)) & ("Ground Truth" %in% names(lib_s_exp))){eval_CTSE_s$`Ground Truth` <- eval_CTSE(lib_s_exp$`Ground Truth`, lib_s_exp$`Ground Truth`, markers_list = state_marker_list)}
+
+saveRDS(eval_CTSE_s, file = here("data/NotebookRData/eval_deconv/eval_CTSE_s.rds"))
+```
+
+# Plot
+
+```{r}
+gene_pressure <- apply(Omega_s, c(2,3), sum)/29
+
+```
+
+
+```{r}
+plot_dumbbell_s <- plot_dumbbellCTSE(eval_CTSE_s, modified = dp_name, original = "BayesPrism",
+                  subtitle = paste0(lib_prep, "-", lib_type, " RNA-seq library"),
+                  group_colors = state_colors)
+
+plot_expspe_s <- plot_ExpSpe(eval_CTSE_s[[dp_name]], eval_CTSE_s$`BayesPrism`, gene_pressure, 
+            title = "State-Level Expression Specificity",
+            subtitle = paste0(dp_name, " on ", lib_prep, "-", lib_type, " RNA-seq library"),
+            mod_name = dp_name, ori_name = "BayesPrism")
+
+plot_DeltaCTSE(eval_CTSE_s[[dp_name]], eval_CTSE_s$BayesPrism, 
+               subtitle = paste0(lib_prep, "-", lib_type, " RNA-seq library"),
+               group_colors = state_colors, 
+               mod_name = dp_name, ori_name = "BayesPrism")
+
+ggsave(
+    filename = here("data/NotebookRData/eval_deconv/plot_dumbbell_s.svg"), 
+    plot = plot_dumbbell_s, 
+    width = (11.5), 
+    height = (6.75), 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+
+ggsave(
+    filename = here("data/NotebookRData/eval_deconv/plot_expspe_s.svg"), 
+    plot = plot_expspe_s, 
+    width = (5.75), 
+    height = (6.75), 
+    units = "in" # Can also use "cm", "mm", or "px"
+)
+
+
+plot_dumbbell_s
+plot_expspe_s
+```
+
+# Compartment
+
+```{r}
+source(here("R/collinearity_analysis.R"))
+phi    <- myPrism@phi_cellState@phi
+collin <- state_collinearity(phi, state_to_compartment,
+                             compartment_levels = names(compartment_to_state))
+
+collin$summary   # per-state within_mean / between_mean / contrast — the numbers
+
+plot_collinearity_heatmap(collin, compartment_colors = compartment_colors)
+plot_collinearity_centrality(
+  collin, compartment_colors = compartment_colors#,
+  #highlight = c("Oligo_01","Oligo_03","Excit_09","Excit_10","Excit_13","EndoMural_02")
+  )
+```
+
+
+```{r}
+#| fig-width: 3.69
+#| fig-height: 5.63
+source(here("R/signed_error.R"))
+
+serr <- state_signed_error(lib_s_frac, state_to_compartment = state_to_compartment,
+                           compartment_levels = names(compartment_to_state))
+
+# View 1 — each method's per-state bias, faceted by compartment
+plot_signed_error(serr, compartment_levels = names(compartment_to_state),
+                  highlight = c("Oligo_01","Oligo_03","Excit_09","Excit_10","Excit_13"),
+                  method_colors = c(BayesPrism = "grey45", `DynaPrism (β = 1.4)` = "#B2182B"))
+
+# View 2 — the niche-pressure shift (DynaPrism − BayesPrism)
+shift <- state_error_shift(serr, reference_method = "BayesPrism", target_method = dp_name)
+plot_error_shift(shift, compartment_levels = names(compartment_to_state),
+                 highlight = c("Oligo_01","Oligo_03","Excit_09","Excit_10","Excit_13"))
+```
+

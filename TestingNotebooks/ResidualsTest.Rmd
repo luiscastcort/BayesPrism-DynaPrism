@@ -1,16 +1,13 @@
 ---
 title: "Residuals Test"
 output:
-  html_document:
-    df_print: paged
+  html_notebook
 ---
 
 # 0. Environment Set-Up
 Packages
 ```{r}
 library(BayesPrism)
-library(Matrix) #readMM()
-library(data.table) # fread()
 library(SingleCellExperiment) # SingleCellExperiment
 library(biomaRt) # Get Gene Symbols from Ensembl IDs
 library(ggplot2)
@@ -91,19 +88,23 @@ gene_map <- getBM(
 new_names <- gene_map$external_gene_name[match(gsub("\\..*", "", rownames(sce)), gene_map$ensembl_gene_id)]
 new_names[is.na(new_names) | new_names == ""] <- rownames(sce)[is.na(new_names) | new_names == ""]
 rownames(sce) <- make.unique(new_names)
+
+rm(mart,gene_map, new_names)
 ```
 
 
 # 3. Selecting the interaction
 ```{r}
+sender_type <- "tumor"
+receiver_type <- "myeloid"
 selected_ligand = "TGFB1"
+
 target_weights = ligand_target_matrix[, selected_ligand]
 top_targets = names(sort(target_weights, decreasing = TRUE)[1:100])
 ```
 
 ```{r}
-sender_type <- "tumor"
-receiver_type <- "myeloid"
+
 # Extract raw counts
 raw_counts <- as.matrix(counts(sce))
 perturbed_counts <- raw_counts
@@ -133,7 +134,7 @@ myPrism <- new.prism(
     outlier.fraction=0.1,
 )
 
-bp_res <- run.prism(prism = myPrism, n.cores=4)
+bp_res <- run.prism(prism = myPrism, n.cores=14)
 ```
 ```{r}
 # Get inferred receiver expression (posterior mean counts)
@@ -149,7 +150,7 @@ true_cpm = (true_rec_exp / sum(true_rec_exp)) * 1e6
 # The Residual: How much did BayesPrism under-estimate?
 # (Focus on common genes between NicheNet and our data)
 common_genes = intersect(names(inf_cpm), names(target_weights))
-residuals = true_cpm[common_genes] - inf_cpm[common_genes]
+residuals = abs(true_cpm[common_genes] - inf_cpm[common_genes])
 
 # We correlate the error (Residual) with the NicheNet Prior (Target Weight)
 correlation_test = cor.test(residuals, target_weights[common_genes], method="spearman")
@@ -168,6 +169,12 @@ ggplot(plot_data, aes(x=NicheNet_Score, y=BayesPrism_Error)) +
   labs(title=paste("Residuals Test:", selected_ligand, "induced changes"),
        x="NicheNet Regulatory Potential",
        y="BayesPrism Estimation Error (True - Inferred)")
+
+plot_data %>%
+  mutate(bin = cut(NicheNet_Score, breaks=seq(0, 0.35, by=0.05))) %>%
+  group_by(bin) %>%
+  summarise(mean_error = mean(BayesPrism_Error)) %>%
+  ggplot(aes(x=bin, y=mean_error)) + geom_col()
 ```
 
 ```{r}
@@ -175,10 +182,18 @@ top_500_genes <- names(sort(target_weights, decreasing = TRUE)[1:500])
 top_common <- intersect(top_500_genes, names(residuals))
 cor.test(residuals[top_common], target_weights[top_common], method="spearman")
 
-plot_data %>%
-  mutate(bin = cut(NicheNet_Score, breaks=seq(0, 0.35, by=0.05))) %>%
-  group_by(bin) %>%
-  summarise(mean_error = mean(BayesPrism_Error)) %>%
-  ggplot(aes(x=bin, y=mean_error)) + geom_col()
+plot_top500 <- data.frame(
+  NicheNet_Score = target_weights[top_common],
+  BayesPrism_Error = residuals[top_common],
+  gene = top_common
+)
+
+ggplot(plot_top500, aes(x=NicheNet_Score, y=BayesPrism_Error)) +
+  geom_point(alpha=0.5) +
+  geom_smooth(method="lm", color="red") +
+  theme_minimal() +
+  labs(title=paste("Residuals Test:", selected_ligand, "induced changes (top 500 genes)"),
+       x="NicheNet Regulatory Potential",
+       y="BayesPrism Estimation Error (True - Inferred)")
 ```
 

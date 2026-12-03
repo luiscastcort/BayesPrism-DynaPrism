@@ -1,0 +1,1088 @@
+---
+title: "DynaPrism"
+subtitle: "A Niche-Aware Extension of BayesPrism for Bulk RNA-seq Deconvolution"
+format:
+  html:
+    page-layout: full
+    embed-resources: true
+server: shiny
+---
+
+<!--
+============================================================
+SETUP NOTES (read before running)
+============================================================
+Required packages: shiny, ggplot2, ggside, plotly, patchwork, dplyr, tidyr, DT
+(MASS is used too but ships with base R, no install needed.)
+Install once with:
+  install.packages(c("shiny", "ggplot2", "ggside", "plotly", "patchwork", "dplyr", "tidyr", "DT"))
+
+To run: open this file in RStudio and click "Run Document"
+(toolbar button with a play icon, appears because of `server: shiny`).
+
+WHY THIS VERSION LOOKS LIKE THIS (v3):
+- LAYOUT: sections 1-2-4-5-6 are plain markdown, read top to bottom
+  (no tabs). The earlier attempt at outer tabs via markdown
+  `{.tabset}` doesn't render correctly when combined with
+  `server: shiny` (documented Quarto bug, see quarto-cli issues
+  #12307 / #10284), so we dropped outer tabs rather than fight it.
+- MATH: equations are written as PLAIN MARKDOWN TEXT ($$...$$),
+  not inside R string literals. Non-`context: server` chunks in a
+  Quarto Shiny doc are rendered once, at render time, by Quarto's
+  normal Pandoc/MathJax pipeline -- exactly like a static document.
+  Math written inside R strings (e.g. p("$$...$$")) is invisible to
+  that pipeline; it's just inert text to R. An earlier attempt used
+  shiny::withMathJax() to compensate, but that introduced its own
+  script-loading problem (404 on the MathJax resource) without
+  fixing anything. Plain markdown math is simpler AND correct here.
+- INTERACTIVITY: section 3's slider and Gibbs step-through are the
+  ONLY parts that need real Shiny reactivity. They use a normal
+  sidebarLayout() + tabsetPanel() defined directly as an R chunk,
+  with matching #| context: server logic below.
+============================================================
+-->
+
+```{r setup}
+#| context: setup
+#| include: false
+
+library(shiny)
+library(ggplot2)
+library(ggside)
+library(plotly)
+library(patchwork)
+library(MASS)       # kde2d() for the 2D joint density estimate; ships with base R
+library(dplyr)
+library(tidyr)
+library(DT)
+
+# ===========================================================================
+# USER CONFIGURATION — edit these three lines to change the sample/modality
+# ===========================================================================
+sample_id    <- "Br6471_mid"   # sample name as it appears in gt_s_frac
+lib_prep     <- "Bulk"         # "Bulk", "Cyto", or "Nuc"
+lib_type     <- "polyA"        # "polyA" or "RiboZeroGold"
+# ===========================================================================
+
+# ---- Data loading ----
+myPrism     <- readRDS("../data/NotebookRData/data_HuukiMyers/myPrism.rds")
+omega_raw   <- readRDS("../data/NotebookRData/Omega/Omega_s_HMHM_ab8b.rds")
+state_colors <- readRDS("../data/NotebookRData/data_HuukiMyers/state_colors.rds")
+blk_n_meta  <- readRDS("../data/NotebookRData/data_HuukiMyers/blk_n_meta.rds")
+gt_s_frac   <- readRDS("../data/NotebookRData/data_HuukiMyers/gt_s_frac.rds")
+
+# Resolve the bulk sample ID from the metadata
+blk_sample <- blk_n_meta[
+  blk_n_meta$Sample == sample_id &
+  blk_n_meta$library_prep == lib_prep &
+  blk_n_meta$library_type == lib_type,
+  "SAMPLE_ID"
+]
+if (length(blk_sample) == 0) stop(
+  "No matching bulk sample found for sample_id='", sample_id,
+  "', lib_prep='", lib_prep, "', lib_type='", lib_type, "'. Check blk_n_meta."
+)
+message("Using bulk sample: ", blk_sample)
+
+# ---- Reference matrix, bulk vector, ground truth ----
+phi    <- myPrism@phi_cellState@phi           # states x genes, rows sum to 1
+X_full <- myPrism@mixture[blk_sample, ]       # named raw-count vector
+
+# Ground truth cell-state proportions from matched snRNA-seq
+# gt_s_frac rows are sample IDs; states are columns
+mu_toy <- as.numeric(gt_s_frac[sample_id, ])
+names(mu_toy) <- colnames(gt_s_frac)
+
+# ---- Gene intersection ----
+# Use all genes present in phi, X, AND Omega. This is the most faithful
+# representation of the real algorithm. To subset for performance, replace
+# genes_common with e.g.: genes_common <- sample(genes_common, 500)
+genes_phi    <- colnames(phi)
+genes_X      <- names(X_full)
+genes_omega  <- dimnames(omega_raw)[[3]]
+genes_omega <- c(
+  "SLC6A11", "SLC7A11", "SLC1A3", "LIFR", "NKAIN3", "EPAS1", "COBLL1", "RBMS3", 
+  "PTPRG", "EBF1", "ZBTB20", "UTRN", "ST6GAL1", "MEF2C", "DOCK4", "DOCK8", 
+  "SFMBT2", "PDE4B", "MOBP", "UBA3", "TMEM165", "QKI", "DOCK10", "KCNH8", 
+  "DOCK5", "RNF220", "UGT8", "ST18", "TNR", "DISC1", "VCAN", "LHFPL3", 
+  "PTPRZ1", "GULP1", "KCNIP4", "FAM153B", "MLIP", "MCHR2", "SLC35F3", "CTNNA2", 
+  "SATB2", "GRID2", "AGBL4", "SLC44A5", "HCN1", "EFNA5", "PDE1A", "NYAP2", 
+  "EPHA3", "CPNE4", "CHRM3", "LRRTM4", "ARPP21", "MTRNR2L12", "RGS12", "KCTD16", 
+  "ZNF804B", "RYR2", "NRXN1", "ZNF385D", "SORCS2", "CADPS", "SEMA3E", "SEMA3A", 
+  "RGS4", "CCK", "MAP1B", "ENC1", "CAMK2A", "NUDT3", "LHX9", "PTPN4", 
+  "LYPD6", "ROBO1", "CDC14A", "KCND3", "ANKRD30BL", "GALNT13", "NCDN", "TMSB10", 
+  "UCHL1", "KAZN", "DAB1", "NOS1AP", "ATP1B1", "SLC1A2", "NRGN", "OLFM3", 
+  "LYPD6B", "ERBB4", "RNF144B", "RUNX2", "CNTNAP2", "CACNA2D3", "FBXL7", "SGCZ", 
+  "NFIB", "MYT1L", "GABRB1", "GRIK3", "SYNPR", "ROBO2", "NXPH1"
+)
+genes_common <- Reduce(intersect, list(genes_phi, genes_X, genes_omega))
+message("Genes in intersection: ", length(genes_common))
+
+phi   <- phi[, genes_common, drop = FALSE]
+X_toy <- X_full[genes_common]
+
+# ---- States and genes ----
+states <- rownames(phi)
+genes  <- genes_common
+
+# Align mu_toy to the states present in phi (gt_s_frac may include states
+# not in phi after QC filtering; phi's states are authoritative)
+mu_toy <- mu_toy[states]
+mu_toy <- mu_toy / sum(mu_toy, na.rm = TRUE)  # renormalize after subsetting
+
+# ---- Color palette ----
+state_colors <- state_colors[names(state_colors) %in% states]
+
+# ---- Convert 3D Omega array to list-of-matrices ----
+# omega_raw: dim 1 = sender, dim 2 = receiver, dim 3 = genes
+# niche_pressure() expects omega_list[[gene]][sender, receiver]
+omega_list <- setNames(
+  lapply(seq_len(dim(omega_raw)[3]), function(g) omega_raw[, , g]),
+  genes_common
+)
+
+# ---- Core probability functions ----
+
+# Baseline BayesPrism read-assignment probability (Eq. 3), normalized across states for one gene
+baseline_prob <- function(mu, phi, gene) {
+  raw <- mu * phi[, gene]
+  raw / sum(raw)
+}
+
+# Niche pressure term I_sg (Eq. 5) for a given gene, all receiver states
+niche_pressure <- function(mu, omega_gene, beta) {
+  sapply(states, function(s) {
+    senders <- setdiff(states, s)
+    beta * sum(mu[senders] * omega_gene[senders, s])
+  })
+}
+
+# Niche-aware read-assignment probability (Eq. 4), normalized
+niche_prob <- function(mu, phi, omega_gene, gene, beta) {
+  I_sg <- niche_pressure(mu, omega_gene, beta)
+  raw <- mu * phi[, gene] * exp(I_sg)
+  raw / sum(raw)
+}
+
+# Draw one sample from a Dirichlet(alpha_vec) distribution using the
+# standard Gamma-normalization construction: if X_i ~ Gamma(alpha_i, 1)
+# independently, then X / sum(X) ~ Dirichlet(alpha). Avoids adding a new
+# package dependency (e.g. MCMCpack, gtools) just for one function.
+rdirichlet1 <- function(alpha_vec) {
+  g <- vapply(alpha_vec, function(a) rgamma(1, shape = a, rate = 1), numeric(1))
+  g / sum(g)
+}
+
+# Apply BayesPrism's pseudo.min flooring to a reference matrix phi (rows =
+# cell states, cols = genes, each row already summing to 1). For each ROW
+# (cell state), only if that row has at least one zero entry:
+#   phi_sg_hat = phi_sg * (1 - pseudo.min * G) + pseudo.min
+# which re-normalizes so the row still sums to 1 while giving every gene a
+# minimum floor of pseudo.min. Rows with all-positive entries are left as-is.
+# This keeps an unlikely cell state from being PERMANENTLY excluded from a
+# gene (a 0 in phi would zero the read-assignment probability regardless of
+# niche pressure). Matches Eq. for phi-hat in BayesPrism.
+apply_pseudo_min <- function(phi_mat, pseudo_min) {
+  if (is.null(pseudo_min) || is.na(pseudo_min) || pseudo_min <= 0) return(phi_mat)
+  G <- ncol(phi_mat)
+  out <- phi_mat
+  for (r in seq_len(nrow(phi_mat))) {
+    if (min(phi_mat[r, ]) == 0) {
+      out[r, ] <- phi_mat[r, ] * (1 - pseudo_min * G) + pseudo_min
+    }
+  }
+  out
+}
+
+# ---- Table 1 real results (hardcoded from manuscript) ----
+
+table1 <- tribble(
+  ~Library, ~Metric, ~beta0, ~beta0.7, ~beta1.4,
+  "polyA-Bulk",    "MAE",     0.1532, 0.1272, 0.0376,
+  "polyA-Bulk",    "SCorr",   0.1675, 0.5706, 0.1820,
+  "polyA-Bulk",    "CCorr",   0.0911, 0.0697, -0.0756,
+  "polyA-Bulk",    "MAECorr", 0.6018, 0.3773, 0.5994,
+  "RiboZero-Bulk", "MAE",     0.0840, 0.0821, 0.0849,
+  "RiboZero-Bulk", "SCorr",   0.7597, 0.7518, 0.7201,
+  "RiboZero-Bulk", "CCorr",   0.1036, 0.1146, 0.0754,
+  "RiboZero-Bulk", "MAECorr", 0.3806, 0.3621, 0.3776
+)
+
+improvement_df <- tribble(
+  ~CellType, ~Direction,
+  "Oligodendrocytes (Oligo)", "Improved",
+  "Endomural cells (EndoMural)", "Improved",
+  "Astrocytes (Astro)", "Worsened",
+  "OPCs", "Worsened (underestimated by both methods)",
+  "Microglia (Micro)", "Underestimated by both methods"
+)
+```
+
+## 1. The Problem
+
+::: {.columns}
+::: {.column width="60%"}
+
+### Genes don't act alone
+
+Standard bulk RNA-seq deconvolution assumes **compositional independence**:
+a cell type's expression profile is treated as fixed, regardless of what
+else is happening in the tissue.
+
+But real cells respond to their **niche** (the cellular neighborhood),
+the extracellular matrix, and secreted factors continuously reshape the
+transcriptomic landscape.
+
+> Almost all current deconvolution methods ignore known cell–cell
+> interaction (CCI) events. This means a substantial, recoverable fraction
+> of biological signal is being systematically discarded.
+
+### What we found
+
+Errors in BayesPrism's cell-type-specific expression (CTSE) estimates are
+**systematically correlated with niche signaling pressure**, genes under
+higher ligand-driven regulatory pressure are more prone to deconvolution
+error.
+
+:::
+::: {.column width="40%"}
+
+```{r hook-plot}
+#| echo: false
+# Display the SVG from the same directory as the .qmd file.
+# In a Quarto server: shiny document, files in the same directory as the
+# .qmd are served directly by Shiny's file server, so a bare filename works.
+tags$img(src = "LigandSignaling.svg",
+         style = "width: 100%; max-width: 500px; display: block; margin: auto;")
+```
+
+:::
+:::
+
+---
+
+## 2. BayesPrism Basics
+
+### How standard deconvolution assigns reads
+
+For a bulk sample, BayesPrism assigns each read of gene $g$ to a cell
+state $s$ with probability proportional to that state's estimated
+**proportion** ($\mu_s$) times its **reference expression** of that gene
+($\phi_{sg}$):
+
+$$P(R_{sg} \mid \mu, \varphi) = \frac{\mu_{s} \ \varphi_{sg}}{\sum_{s \in \mathcal{S}}\mu_{s} \ \varphi_{sg}} \qquad \text{(Eq. 3)}$$
+
+This is then normalized across states so probabilities sum to 1 for each gene.
+
+::: {.columns}
+::: {.column width="50%"}
+
+**Full reference matrix ($\hat{\varphi}$)** 29 states × 12,624 genes, with `pseudo.min` flooring:
+
+```{r}
+#| echo: false
+numericInput("pseudo_min", "pseudo.min:",
+             value = 1e-8, min = 0, max = 0.05, step = 1e-8, width = "160px")
+```
+
+```{r}
+#| echo: false
+tableOutput("phi_floored_table")
+```
+
+`pseudo.min` floors any zero entries in $\hat{\varphi}$ so no cell state is
+permanently excluded from a gene: $\hat{\varphi}_{sg} = \varphi_{sg}(1 -
+\text{pseudo.min} \cdot G) + \text{pseudo.min}$ (per row, only when a zero
+is present). Try setting it to 0.05 to see the effect on the reference.
+
+**Toy proportions ($\mu$):** A = 0.5, B = 0.3, C = 0.2
+
+:::
+::: {.column width="50%"}
+
+```{r baseline-plot}
+#| echo: false
+# Show first 20 genes as a readable preview -- with real data there are
+# thousands of genes and all would be unreadable on a single bar chart.
+genes_preview <- genes[seq_len(min(20, length(genes)))]
+baseline_df <- do.call(rbind, lapply(genes_preview, function(g) {
+  p <- baseline_prob(mu_toy, phi, g)
+  data.frame(gene = g, state = names(p), prob = as.numeric(p))
+}))
+
+ggplot(baseline_df, aes(x = gene, y = prob, fill = state)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(values = state_colors) +
+  labs(title = "Baseline read assignment (no niche pressure)",
+       subtitle = paste0("First 20 of ", length(genes), " genes shown"),
+       x = "Gene", y = "P(assigned to state)", fill = "State") +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 8))
+```
+
+:::
+:::
+
+Reads get sorted into cell states based purely on **how much of that
+gene each state's reference expresses, weighted by how common that
+state is**. This is the baseline we build on.
+
+---
+
+## 3. Niche Pressure
+
+### The core idea
+
+We introduce a **niche pressure term** $I_{sg}$, which modifies the
+assignment probability so that expression patterns consistent with
+niche-driven regulation become more likely:
+
+$$P(R_{sg} \mid \mu, \varphi; \beta) = \frac{\mu_{s} \varphi_{sg} e^{I_{sg}(\mu, \beta)}}{\sum_{s \in \mathcal{S}} \mu_{s} \varphi_{sg} e^{I_{sg}(\mu, \beta)}} \qquad \text{(Eq. 4)}$$
+
+$$I_{sg}(\mu, \beta) = \beta \sum_{k \neq s} \mu_k \, \Omega_{k \to s, g} \qquad \text{(Eq. 5)}$$
+
+Where $\Omega_{k \to s, g}$ is the regulatory pressure sender state $k$
+exerts on receiver state $s$ for gene $g$, derived from NicheNet
+ligand–target priors (see Section 4).
+
+### Try it
+
+The widget below runs genuine Multinomial/Dirichlet Gibbs sampling on the
+toy example. Adjust $\beta$ to control niche pressure weight; the
+read-assignment plot updates immediately, showing the mechanism before
+running the sampler. The proportion and joint-distribution plots update as
+you step through or batch-run iterations.
+
+```{r}
+#| panel: fill
+sidebarLayout(
+  sidebarPanel(
+    width = 3,
+    numericInput("beta", "Niche pressure weight (β):",
+                 value = 1.5, min = 0, step = 0.1),
+    helpText("At β = 0 this reduces exactly to standard BayesPrism.",
+             "Restricted to β ≥ 0."),
+    hr(),
+    actionButton("gibbs_step", "Next iteration ▶", class = "btn-primary"),
+    fluidRow(
+      column(7, numericInput("gibbs_n_run", NULL, value = 20, min = 1, max = 1000, step = 1)),
+      column(5, actionButton("gibbs_run_n", "Run N ⏩"))
+    ),
+    actionButton("gibbs_reset", "Reset", class = "btn-warning"),
+    hr(),
+    numericInput("gibbs_burnin", "Burn-in (discard first N draws):",
+                 value = 10, min = 0, step = 1),
+    sliderInput("gibbs_thin", "Thinning interval (keep every k-th draw):",
+                min = 1, max = 10, value = 1, step = 1),
+    hr(),
+    tags$b("Joint trajectory controls:"),
+    selectInput("joint_state", "Cell state (s):", choices = states, selected = states[1]),
+    selectInput("joint_gene", "Gene (read-assignment + joint plots):", choices = genes, selected = genes[1]),
+    checkboxInput("joint_show_burnin", "Show burn-in draws (faded triangles)", value = FALSE),
+    checkboxInput("joint_show_thinned", "Show thinned-out draws (faded circles)", value = FALSE),
+    hr(),
+    helpText("Real Gibbs sampling: U ~ Multinomial(P(R|μ,β), X_g) (Eq. 2)",
+             "per gene, then μ ~ Dirichlet(α + Σ_g U) (Eq. 1), α = 1.",
+             "Initialized at μₛ = 1/|S|. pseudo.min set in Section 2.")
+  ),
+  mainPanel(
+    width = 9,
+    tags$b("Read-assignment probabilities for selected gene (updates with β):"),
+    plotOutput("beta_plot", height = "280px"),
+    tags$hr(),
+    plotOutput("gibbs_plot", height = "320px"),
+    verbatimTextOutput("gibbs_status"),
+    tags$hr(),
+    tags$b("Trace plot: raw sampled μ at each iteration:"),
+    helpText(
+      tags$b("How to read this:"), " Each line is one cell state's sampled proportion μₛ",
+      "at every draw; the raw, noisy chain, not a smoothed average. The shaded region",
+      "marks the burn-in period (draws excluded from the posterior mean).",
+      tags$br(), tags$br(),
+      tags$b("What a good chain looks like:"), " After burn-in, the lines should look like",
+      "a 'hairy caterpillar': rapid, seemingly random fluctuations around a stable mean,",
+      "with no slow drift, no long runs stuck at one value, and no sudden jumps to a new",
+      "level. This is called good mixing: the sampler is exploring the posterior efficiently.",
+      tags$br(), tags$br(),
+      tags$b("What to look for:"), " (1) The early burn-in segment (shaded) starts near",
+      "1/|S| = 0.33 for all states and drifts toward the posterior; that drift is exactly",
+      "why burn-in draws are discarded. (2) Post-burn-in, all three states should stabilize",
+      "at different levels reflecting their true proportions."
+    ),
+    plotOutput("trace_plot", height = "320px"),
+    tags$b("Autocorrelation function (ACF) of sampled draws:"),
+    helpText("ACF measures how correlated each draw is with draws k steps earlier (lag k).",
+             "A good chain shows autocorrelation that drops quickly to zero successive",
+             "draws are nearly independent. High autocorrelation at many lags indicates",
+             "poor mixing and motivates thinning. The dashed blue lines mark the 95%",
+             "significance threshold: bars within them are not significantly different from zero.",
+             "The shown set (burn-in / thinned-out) reacts to the checkboxes above."),
+    plotOutput("acf_plot", height = "280px"),
+    tags$hr(),
+    plotOutput("joint_plot", height = "430px"),
+    tags$hr(),
+    tags$b("3D joint density surface (rotatable):"),
+    plotlyOutput("joint_surface", height = "480px"),
+    tags$hr(),
+    tags$b("Posterior summary (kept draws only):"),
+    helpText("Posterior mean and 95% credible interval for μ (all states) and",
+             "U[s, g] (selected gene)m computed from kept draws only",
+             "(post burn-in + thinning), the same set used in the bar chart above."),
+    tableOutput("posterior_summary_table")
+  )
+)
+```
+
+```{r}
+#| context: server
+
+# Reference matrix with BayesPrism's pseudo.min flooring applied (per row,
+# only where a row has a zero). Reactive because pseudo.min is user-adjustable.
+phi_floored <- reactive({
+  apply_pseudo_min(phi, input$pseudo_min)
+})
+
+# Display the floored phi in section 2 as a reactive table so the audience
+# can see exactly what pseudo.min does to the reference matrix.
+output$phi_floored_table <- renderTable({
+  pf <- phi_floored()
+  # Show only the first 8 genes as a preview -- the full matrix
+  # (states x thousands of genes) is not meaningfully displayable.
+  preview <- round(pf[, seq_len(min(8, ncol(pf))), drop = FALSE], 6)
+  colnames(preview) <- paste0(colnames(preview),
+                               if (ncol(pf) > 8) c(rep("", 7), "  ...") else "")
+  preview
+}, rownames = TRUE, digits = 6)
+
+output$beta_plot <- renderPlot({
+  g <- input$joint_gene
+  beta_val <- input$beta
+  if (is.null(beta_val) || is.na(beta_val) || beta_val < 0) beta_val <- 0
+  phi_use <- phi_floored()
+
+  baseline <- baseline_prob(mu_toy, phi_use, g)
+  niche    <- niche_prob(mu_toy, phi_use, omega_list[[g]], g, beta_val)
+
+  df <- data.frame(
+    state = rep(states, 2),
+    prob = c(baseline, niche),
+    type = rep(c("BayesPrism (baseline)", paste0("DynaPrism (β = ", beta_val, ")")), each = length(states))
+  )
+  df <- data.frame(
+    state = rep(states, 2),
+    prob = c(baseline, niche),
+    type = rep(c("BayesPrism (baseline)", paste0("DynaPrism (β = ", beta_val, ")")), each = length(states))
+  )
+  df$type <- factor(df$type, levels = unique(df$type))
+  # Order states by baseline probability descending so the most-assigned
+  # states appear at the top -- makes the niche-pressure shift easier to see.
+  state_order <- names(sort(baseline, decreasing = FALSE))
+  df$state <- factor(df$state, levels = state_order)
+
+  ggplot(df, aes(y = state, x = prob, fill = state)) +
+    geom_col() +
+    scale_fill_manual(values = state_colors) +
+    scale_x_continuous(limits = c(0, 1), expand = c(0, 0.01)) +
+    facet_wrap(~type) +
+    labs(title = paste("Read-assignment probability for gene", g),
+         y = "Cell state", x = "P(read assigned to state)") +
+    theme_minimal(base_size = 11) +
+    theme(legend.position = "none",
+          axis.text.y = element_text(size = 7))
+})
+
+gibbs_state <- reactiveValues(
+  mu_history = NULL,  # one row per draw: the mu_s SAMPLED that iteration
+  U_history = NULL,   # list of U_sg matrices (state x gene) SAMPLED that iteration
+  iter = 0
+)
+
+ALPHA_PRIOR <- 1  # Dirichlet prior alpha (Eq. 1); fixed to match the real DynaPrism runs (alpha = 1)
+
+# One real Gibbs draw: U ~ Multinomial(P(R|mu,beta), X) per gene (Eq. 2),
+# then mu ~ Dirichlet(alpha + sum_g U) (Eq. 1). This is genuine sampling,
+# not the expectation -- rerunning with the same beta gives a different
+# (noisy) trajectory each time, which is the actual point of showing it.
+gibbs_draw_one <- function(mu_current, beta, phi_use) {
+  U_sg <- sapply(genes, function(g) {
+    p <- niche_prob(mu_current, phi_use, omega_list[[g]], g, beta)
+    as.numeric(rmultinom(1, size = unname(X_toy[g]), prob = p))  # Eq. 2: real multinomial draw
+  })
+  rownames(U_sg) <- states
+  colnames(U_sg) <- genes
+
+  alpha_post <- ALPHA_PRIOR + rowSums(U_sg)  # Eq. 1: Dirichlet posterior parameters
+  mu_new <- rdirichlet1(alpha_post)           # Eq. 1: real Dirichlet draw
+  names(mu_new) <- states
+
+  list(mu = mu_new, U = U_sg)
+}
+
+init_chain_if_needed <- function() {
+  if (is.null(gibbs_state$mu_history)) {
+    # BayesPrism initializes Gibbs sampling assuming all states are equally
+    # likely: mu_s = 1 / |S|. This is the actual starting assumption, not
+    # the toy ground truth -- convergence toward mu_toy is what we're
+    # demonstrating, so we must not start there.
+    mu_init <- setNames(rep(1 / length(states), length(states)), states)
+    gibbs_state$mu_history <- matrix(mu_init, nrow = 1, dimnames = list(NULL, states))
+    gibbs_state$U_history <- list()
+    gibbs_state$iter <- 0
+  }
+}
+
+run_gibbs_iterations <- function(n, beta, phi_use) {
+  init_chain_if_needed()
+  for (i in seq_len(n)) {
+    mu_current <- gibbs_state$mu_history[nrow(gibbs_state$mu_history), ]
+    draw <- gibbs_draw_one(mu_current, beta, phi_use)
+    gibbs_state$mu_history <- rbind(gibbs_state$mu_history, draw$mu)
+    gibbs_state$U_history[[length(gibbs_state$U_history) + 1]] <- draw$U
+    gibbs_state$iter <- gibbs_state$iter + 1
+  }
+}
+
+observeEvent(input$gibbs_reset, {
+  gibbs_state$mu_history <- NULL
+  gibbs_state$U_history <- NULL
+  gibbs_state$iter <- 0
+})
+
+observeEvent(input$gibbs_step, {
+  beta_val <- input$beta
+  if (is.null(beta_val) || is.na(beta_val) || beta_val < 0) beta_val <- 0
+  run_gibbs_iterations(1, beta_val, phi_floored())
+})
+
+observeEvent(input$gibbs_run_n, {
+  beta_val <- input$beta
+  if (is.null(beta_val) || is.na(beta_val) || beta_val < 0) beta_val <- 0
+  RUN_CAP <- 1000
+  requested <- input$gibbs_n_run
+  if (is.null(requested) || is.na(requested)) requested <- 1
+  requested <- round(requested)
+  n <- max(1, min(RUN_CAP, requested))
+  if (requested > RUN_CAP) {
+    showNotification(
+      paste0("Requested ", requested, " iterations, but the maximum per run is ",
+             RUN_CAP, ". Running ", RUN_CAP, " this time (click again to add more)."),
+      type = "warning", duration = 6
+    )
+  }
+  run_gibbs_iterations(n, beta_val, phi_floored())
+})
+
+# Given the total number of draws so far, return a logical vector (one per
+# draw, draws are 1-indexed here) marking which are "kept" under the current
+# burn-in + thinning settings -- shared by both plots so they stay consistent.
+kept_mask <- function(n_draws, burn_in, thin) {
+  if (n_draws < 1) return(logical(0))
+  idx <- seq_len(n_draws)
+  post_burnin <- idx > burn_in
+  thinned <- ((idx - burn_in - 1) %% thin == 0) & post_burnin
+  thinned
+}
+
+output$gibbs_plot <- renderPlot({
+  if (is.null(gibbs_state$mu_history) || nrow(gibbs_state$mu_history) < 1) {
+    return(ggplot() + annotate("text", x = 0, y = 0, label = "Click 'Next iteration' or 'Run N' to begin") +
+             theme_void())
+  }
+
+  # numericInput can briefly yield NA or non-integer values while typing; guard.
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  thin <- input$gibbs_thin
+  n_draws <- gibbs_state$iter  # mu_history has n_draws + 1 rows (row 1 = init, not a draw)
+
+  bars <- list()
+
+  # Bar 1: initialization (mu_s = 1/|S|), shown as its own bar for context
+  bars[[length(bars) + 1]] <- data.frame(
+    bar = "Init\n(μ = 1/|S|)", state = states, mu = gibbs_state$mu_history[1, ]
+  )
+
+  # Bar 2: posterior mean over KEPT draws only (post burn-in + thinning) --
+  # the actual Bayesian point estimate BayesPrism reports.
+  if (n_draws >= 1) {
+    keep <- kept_mask(n_draws, burn_in, thin)
+    if (any(keep)) {
+      kept_rows <- which(keep) + 1  # +1 maps draw index -> mu_history row index
+      post_mean <- colMeans(gibbs_state$mu_history[kept_rows, , drop = FALSE])
+      bars[[length(bars) + 1]] <- data.frame(
+        bar = paste0("Posterior mean\n(", sum(keep), " kept draws)"),
+        state = states,
+        mu = post_mean
+      )
+    }
+  }
+
+  # Bar 3: ground truth (the toy mu used to generate X_toy).
+  bars[[length(bars) + 1]] <- data.frame(bar = "Truth", state = names(mu_toy), mu = as.numeric(mu_toy))
+
+  plot_df <- do.call(rbind, bars)
+  plot_df$bar <- factor(plot_df$bar, levels = unique(plot_df$bar))
+  plot_df$state <- factor(plot_df$state, levels = sort(states))  # consistent stacking order A/B/C
+
+  ggplot(plot_df, aes(x = bar, y = mu, fill = state)) +
+    geom_col(position = "stack", width = 0.6) +
+    scale_fill_manual(values = state_colors) +
+    ylim(0, 1) +
+    labs(title = "Estimated cell-state proportions (μ): initial guess → posterior mean → truth",
+         subtitle = paste0(n_draws, " total draws · burn-in = ", burn_in, " · thin = ", thin),
+         x = NULL, y = expression(mu[s]), fill = "State") +
+    theme_minimal(base_size = 14) +
+    theme(plot.subtitle = element_text(size = 10.5, color = "grey40"),
+          axis.text.x = element_text(size = 11))
+})
+
+output$gibbs_status <- renderText({
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  thin <- input$gibbs_thin
+  n_draws <- gibbs_state$iter
+  if (n_draws < 1) {
+    return("No draws yet.")
+  }
+  keep <- kept_mask(n_draws, burn_in, thin)
+  paste0(
+    "Total draws: ", n_draws, "  |  ",
+    "Burn-in (discarded): ", min(burn_in, n_draws), "  |  ",
+    "Post burn-in: ", max(0, n_draws - burn_in), "  |  ",
+    "Kept after thinning (used in posterior mean): ", sum(keep)
+  )
+})
+
+output$trace_plot <- renderPlot({
+  if (is.null(gibbs_state$mu_history) || gibbs_state$iter < 1) {
+    return(ggplot() +
+             annotate("text", x = 0, y = 0, label = "Click 'Next iteration' or 'Run N' to begin") +
+             theme_void())
+  }
+
+  s <- input$joint_state
+  g <- input$joint_gene
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  n_draws <- gibbs_state$iter
+  shade_end <- min(burn_in, n_draws)
+
+  # ---- mu trace (left panel) ----
+  mu_vals <- gibbs_state$mu_history[, s]   # one value per draw (including init row 1)
+  mu_df <- data.frame(draw = 0:n_draws, value = mu_vals)
+
+  p_mu <- ggplot(mu_df, aes(x = draw, y = value)) +
+    geom_line(linewidth = 0.7, color = state_colors[s], alpha = 0.9) +
+    geom_point(size = 0.9, color = state_colors[s], alpha = 0.6) +
+    labs(title = bquote("Trace: " ~ mu[.(s)]),
+         x = "Draw number", y = bquote(mu[.(s)])) +
+    ylim(0, 1) +
+    theme_minimal(base_size = 13)
+
+  # ---- U trace (right panel) ----
+  # U_history has n_draws entries (no init row); draw index i -> U_history[[i]]
+  U_vals <- vapply(seq_len(n_draws),
+                   function(i) gibbs_state$U_history[[i]][s, g],
+                   numeric(1))
+  U_df <- data.frame(draw = seq_len(n_draws), value = U_vals)
+
+  p_U <- ggplot(U_df, aes(x = draw, y = value)) +
+    geom_line(linewidth = 0.7, color = state_colors[s], alpha = 0.9) +
+    geom_point(size = 0.9, color = state_colors[s], alpha = 0.6) +
+    labs(title = bquote("Trace: " ~ U[paste(.(s), ",", .(g))]),
+         x = "Draw number",
+         y = bquote(U[paste(.(s), ",", .(g))])) +
+    theme_minimal(base_size = 13)
+
+  # Add burn-in shading to both panels
+  add_burnin_shade <- function(p, x_max) {
+    if (shade_end < 1) return(p)
+    p +
+      annotate("rect",
+               xmin = 0.5, xmax = shade_end + 0.5,
+               ymin = -Inf, ymax = Inf,
+               fill = "grey80", alpha = 0.4) +
+      annotate("text", x = shade_end / 2, y = Inf,
+               label = "burn-in", size = 3.2, color = "grey40",
+               fontface = "italic", vjust = 1.5)
+  }
+
+  p_mu <- add_burnin_shade(p_mu)
+  p_U  <- add_burnin_shade(p_U)
+
+  # Re-draw lines on top of shading
+  p_mu <- p_mu +
+    geom_line(linewidth = 0.7, color = state_colors[s], alpha = 0.9) +
+    geom_point(size = 0.9, color = state_colors[s], alpha = 0.6)
+  p_U <- p_U +
+    geom_line(linewidth = 0.7, color = state_colors[s], alpha = 0.9) +
+    geom_point(size = 0.9, color = state_colors[s], alpha = 0.6)
+
+  p_mu + p_U   # patchwork side-by-side composition
+})
+
+output$acf_plot <- renderPlot({
+  if (is.null(gibbs_state$U_history) || length(gibbs_state$U_history) < 1) {
+    return(ggplot() +
+             annotate("text", x = 0, y = 0, label = "Run iterations to compute ACF") +
+             theme_void())
+  }
+
+  s <- input$joint_state
+  g <- input$joint_gene
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  thin <- input$gibbs_thin
+  show_burnin  <- isTRUE(input$joint_show_burnin)
+  show_thinned <- isTRUE(input$joint_show_thinned)
+  n_iter <- gibbs_state$iter
+
+  # Determine which draws to include, mirroring the joint_plot shown-set logic.
+  # ACF reacts to the same checkboxes so the audience can see directly how
+  # burn-in and thinning choices affect the autocorrelation structure.
+  kept    <- kept_mask(n_iter, burn_in, thin)
+  is_bi   <- seq_len(n_iter) <= burn_in
+  cls     <- ifelse(is_bi, "burn-in", ifelse(kept, "kept", "thinned-out"))
+  show_classes <- c("kept",
+                    if (show_burnin)  "burn-in",
+                    if (show_thinned) "thinned-out")
+  use_idx <- which(cls %in% show_classes)
+
+  if (length(use_idx) < 5) {
+    return(ggplot() +
+             annotate("text", x = 0, y = 0,
+                      label = "Need at least 5 draws in the shown set to compute ACF") +
+             theme_void())
+  }
+
+  # Extract mu and U series for the shown draws.
+  # mu_history rows 2.. are draws; row i+1 = draw i.
+  mu_series <- gibbs_state$mu_history[use_idx + 1, s]
+  U_series  <- vapply(use_idx,
+                      function(i) gibbs_state$U_history[[i]][s, g],
+                      numeric(1))
+
+  # Compute ACF via base R, suppressing the auto-plot, then extract values.
+  acf_mu <- acf(mu_series, plot = FALSE, lag.max = min(40, length(mu_series) - 1))
+  acf_U  <- acf(U_series,  plot = FALSE, lag.max = min(40, length(U_series)  - 1))
+
+  # 95% significance threshold: ±1.96 / sqrt(n)
+  n_used   <- length(use_idx)
+  ci_bound <- 1.96 / sqrt(n_used)
+
+  # Build tidy data frames, dropping lag 0 (always = 1, uninformative)
+  make_acf_df <- function(acf_obj, variable) {
+    data.frame(
+      lag  = as.numeric(acf_obj$lag)[-1],
+      acf  = as.numeric(acf_obj$acf)[-1],
+      variable = variable
+    )
+  }
+
+  acf_df <- rbind(
+    make_acf_df(acf_mu, paste0("mu[", s, "]")),
+    make_acf_df(acf_U,  paste0("U[", s, ",", g, "]"))
+  )
+
+  shown_label <- paste0(
+    "Shown set: ",
+    paste(show_classes, collapse = " + "),
+    " (n = ", n_used, " draws)"
+  )
+
+  ggplot(acf_df, aes(x = lag, y = acf)) +
+    geom_col(fill = state_colors[s], alpha = 0.8, width = 0.7) +
+    geom_hline(yintercept = 0, linewidth = 0.4) +
+    geom_hline(yintercept =  ci_bound, linetype = "dashed",
+               color = "#2166ac", linewidth = 0.7) +
+    geom_hline(yintercept = -ci_bound, linetype = "dashed",
+               color = "#2166ac", linewidth = 0.7) +
+    facet_wrap(~variable, scales = "free_y",
+               labeller = label_parsed) +
+    scale_x_continuous(breaks = scales::pretty_breaks(n = 8)) +
+    ylim(-1, 1) +
+    labs(title = paste0("ACF of sampled draws for state ", s, ", gene ", g),
+         subtitle = shown_label,
+         x = "Lag", y = "Autocorrelation") +
+    theme_minimal(base_size = 13) +
+    theme(plot.subtitle = element_text(size = 10, color = "grey40"))
+})
+
+output$joint_plot <- renderPlot({
+  if (is.null(gibbs_state$U_history) || length(gibbs_state$U_history) < 1) {
+    return(ggplot() + annotate("text", x = 0, y = 0,
+                                label = "Click 'Next iteration' or 'Run N' (on the Gibbs tab) to begin") +
+             theme_void())
+  }
+
+  s <- input$joint_state
+  g <- input$joint_gene
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  thin <- input$gibbs_thin
+  show_burnin <- isTRUE(input$joint_show_burnin)
+  show_thinned <- isTRUE(input$joint_show_thinned)
+
+  # Each U_history[[i]] was drawn USING mu_history[i, ] (the mu current at
+  # that step) as the multinomial probabilities -- so we pair U_sg[i] with
+  # mu_history[i, ] to show the actual joint state the sampler was in when
+  # that draw was made.
+  n_iter <- length(gibbs_state$U_history)
+  traj_df <- do.call(rbind, lapply(seq_len(n_iter), function(i) {
+    data.frame(
+      draw = i,
+      mu_s = gibbs_state$mu_history[i, s],
+      U_sg = gibbs_state$U_history[[i]][s, g]
+    )
+  }))
+
+  # Categorize each draw into exactly one of three classes:
+  #  - "burn-in"     : within the burn-in segment (chain not yet converged)
+  #  - "thinned-out" : post burn-in but dropped by the thinning interval
+  #  - "kept"        : post burn-in AND on the thinning interval (used in posterior mean)
+  kept <- kept_mask(n_iter, burn_in, thin)
+  is_burnin <- seq_len(n_iter) <= burn_in
+  traj_df$class <- ifelse(is_burnin, "burn-in",
+                          ifelse(kept, "kept", "thinned-out"))
+
+  # Show kept always; add burn-in and/or thinned-out only if their box is checked.
+  # Densities follow exactly the shown set (ggside computes them from plot_df).
+  show_classes <- c("kept",
+                    if (show_burnin) "burn-in",
+                    if (show_thinned) "thinned-out")
+  plot_df <- traj_df[traj_df$class %in% show_classes, , drop = FALSE]
+  if (nrow(plot_df) < 1) {
+    return(ggplot() + annotate("text", x = 0, y = 0,
+                                label = "No kept draws yet under current burn-in/thinning") +
+             theme_void())
+  }
+
+  # Aesthetics per class: kept = solid circle; thinned-out = faded circle;
+  # burn-in = faded triangle (distinct shape, since it's a convergence concern,
+  # not just subsampling).
+  plot_df$point_alpha <- ifelse(plot_df$class == "kept", 1, 0.3)
+  plot_df$point_shape <- ifelse(plot_df$class == "burn-in", 17, 16)  # 17 = triangle, 16 = circle
+
+  n_kept <- sum(traj_df$class == "kept")
+  n_burnin <- sum(traj_df$class == "burn-in")
+  n_thinned <- sum(traj_df$class == "thinned-out")
+
+  p <- ggplot(plot_df, aes(x = mu_s, y = U_sg)) +
+    geom_point(aes(color = draw, alpha = point_alpha, shape = point_shape), size = 3) +
+    # ggside marginal densities -- computed from the same (filtered) plot_df,
+    # so they automatically reflect whichever classes are currently shown.
+    geom_xsidedensity(aes(y = after_stat(density)), fill = "grey70", color = "grey40", alpha = 0.5) +
+    geom_ysidedensity(aes(x = after_stat(density)), fill = "grey70", color = "grey40", alpha = 0.5) +
+    scale_alpha_identity() +
+    scale_shape_identity() +
+    scale_color_viridis_c(option = "plasma", name = "Draw #") +
+    labs(title = paste0("Joint distribution: U[", s, ",", g, "] vs. μ_", s),
+         subtitle = paste0(
+           "Genuine Multinomial/Dirichlet sampling noise.  ",
+           "Kept: ", n_kept,
+           "  |  Burn-in: ", n_burnin, if (show_burnin) " (shown ▲)" else " (hidden)",
+           "  |  Thinned-out: ", n_thinned, if (show_thinned) " (shown ●)" else " (hidden)"
+         ),
+         x = bquote(mu[.(s)]),
+         y = bquote(U[paste(.(s), ",", .(g))])) +
+    theme_minimal(base_size = 14) +
+    theme(plot.subtitle = element_text(size = 10.5, color = "grey40"),
+          ggside.panel.scale = 0.25)
+
+  p
+})
+
+output$joint_surface <- renderPlotly({
+  if (is.null(gibbs_state$U_history) || length(gibbs_state$U_history) < 1) {
+    return(plotly_empty(type = "scatter", mode = "markers") |>
+             layout(title = "Run iterations to build the density surface"))
+  }
+
+  s <- input$joint_state
+  g <- input$joint_gene
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  thin <- input$gibbs_thin
+  show_burnin <- isTRUE(input$joint_show_burnin)
+  show_thinned <- isTRUE(input$joint_show_thinned)
+
+  n_iter <- length(gibbs_state$U_history)
+  traj_df <- do.call(rbind, lapply(seq_len(n_iter), function(i) {
+    data.frame(
+      mu_s = gibbs_state$mu_history[i, s],
+      U_sg = gibbs_state$U_history[[i]][s, g]
+    )
+  }))
+
+  # Same "shown set" logic as the 2D scatter, so both plots agree.
+  kept <- kept_mask(n_iter, burn_in, thin)
+  is_burnin <- seq_len(n_iter) <= burn_in
+  cls <- ifelse(is_burnin, "burn-in", ifelse(kept, "kept", "thinned-out"))
+  show_classes <- c("kept",
+                    if (show_burnin) "burn-in",
+                    if (show_thinned) "thinned-out")
+  pts <- traj_df[cls %in% show_classes, , drop = FALSE]
+
+  # A 2D KDE needs enough points (and some spread on each axis) to be meaningful.
+  MIN_PTS <- 20
+  if (nrow(pts) < MIN_PTS ||
+      length(unique(pts$mu_s)) < 3 || length(unique(pts$U_sg)) < 3) {
+    return(plotly_empty(type = "scatter", mode = "markers") |>
+             layout(title = paste0("Need at least ", MIN_PTS,
+                                    " varied draws for a density surface (have ", nrow(pts),
+                                    "), use 'Run N' to add more")))
+  }
+
+  # 2D kernel density estimate over the (mu_s, U_sg) plane.
+  kd <- MASS::kde2d(pts$mu_s, pts$U_sg, n = 60)
+
+  # Per plotly's R docs, kde2d output is passed directly: x = kd$x, y = kd$y,
+  # z = kd$z (no transpose). plotly maps the z matrix's columns to x and rows
+  # to y, which already matches kde2d's (x = rows-arg, y = cols-arg) layout
+  # when x/y grids are supplied explicitly.
+  plot_ly(x = kd$x, y = kd$y, z = kd$z) |>
+    add_surface(colorscale = "Viridis", showscale = TRUE,
+                colorbar = list(title = "density")) |>
+    layout(
+      title = paste0("Estimated joint density of (μ_", s, ", U[", s, ",", g, "])"),
+      scene = list(
+        xaxis = list(title = paste0("μ_", s)),
+        yaxis = list(title = paste0("U[", s, ",", g, "]")),
+        zaxis = list(title = "density")
+      )
+    )
+})
+
+output$posterior_summary_table <- renderTable({
+  if (is.null(gibbs_state$mu_history) || gibbs_state$iter < 1) {
+    return(data.frame(Message = "No draws yet. Run iterations to populate the summary."))
+  }
+
+  burn_in <- input$gibbs_burnin
+  if (is.null(burn_in) || is.na(burn_in)) burn_in <- 0
+  burn_in <- max(0, floor(burn_in))
+  thin <- input$gibbs_thin
+  g <- input$joint_gene
+  n_draws <- gibbs_state$iter
+  keep <- kept_mask(n_draws, burn_in, thin)
+
+  if (!any(keep)) {
+    return(data.frame(Message = "No kept draws under current burn-in/thinning settings."))
+  }
+
+  # mu summaries: kept rows of mu_history (rows 2 onward are draws; +1 offset)
+  kept_rows <- which(keep) + 1
+  mu_kept <- gibbs_state$mu_history[kept_rows, , drop = FALSE]
+
+  # U[s, g] summaries: extract selected gene column from each kept U matrix
+  U_kept <- vapply(which(keep), function(i) {
+    gibbs_state$U_history[[i]][, g]  # named numeric: one value per state
+  }, numeric(length(states)))
+  # U_kept is states x kept_draws; each row is one state's U values across draws
+  rownames(U_kept) <- states
+
+  do.call(rbind, lapply(states, function(s) {
+    mu_vals <- mu_kept[, s]
+    U_vals  <- U_kept[s, ]
+    data.frame(
+      State            = s,
+      `μ mean`         = mean(mu_vals),
+      `μ 2.5%`         = quantile(mu_vals, 0.025),
+      `μ 97.5%`        = quantile(mu_vals, 0.975),
+      `U[s,g] mean`    = mean(U_vals),
+      `U[s,g] 2.5%`   = quantile(U_vals, 0.025),
+      `U[s,g] 97.5%`  = quantile(U_vals, 0.975),
+      check.names = FALSE
+    )
+  }))
+}, digits = 4, striped = TRUE, hover = TRUE, bordered = TRUE)
+```
+
+---
+
+## 4. Where Ω Comes From
+
+The regulatory pressure tensor $\Omega_{k \to s, g}$ is not arbitrary, it's
+built from NicheNet priors and the single-cell reference itself:
+
+$$\Omega_{k \to s, g} = \sum_{l \in L} \lambda_{lg} \, L_{kl} \, \varrho_{sl} \, C_{lg} \qquad \text{(Eq. 6)}$$
+
+```{r omega-diagram}
+#| echo: false
+tags$img(src = "Omega.svg",
+         style = "width: 100%; max-width: 500px; display: block; margin: auto;")
+```
+
+**Key idea:** $C_{lg}$ supplies *directionality*, NicheNet's regulatory
+potential alone doesn't tell us whether a ligand activates or inhibits a
+target. $C_{lg}$ is built from Spearman correlations between ligand
+expression and target expression across reference samples, aggregated via
+Stouffer's method and normalized by the 95th percentile of $|Z|$.
+
+---
+
+## 5. Real Results (DLPFC data)
+
+### Cell-type fraction performance (Table 1)
+
+```{r table1-display}
+#| echo: false
+DT::datatable(
+  table1 |> rename(`β = 0` = beta0, `β = 0.7` = beta0.7, `β = 1.4` = beta1.4),
+  options = list(dom = 't', pageLength = 8),
+  rownames = FALSE
+)
+```
+
+::: {.callout-note}
+**polyA-Bulk:** SCorr and MAECorr best at β = 0.7; MAE best at β = 1.4.
+**RiboZero-Bulk:** nearly all metrics improve with niche pressure except SCorr.
+:::
+
+### Correlation with BayesPrism error
+
+- Niche regulatory pressure term improved correlation with BayesPrism
+  error by **+0.0564** on average over raw NicheNet regulatory potential.
+- Using probability shift further improved correlation by **+0.0392**
+  on average over absolute niche pressure alone.
+- All correlations significant at $p < 2\times10^{-16}$.
+
+### What improved, what didn't
+
+```{r results-summary}
+#| echo: false
+knitr::kable(improvement_df)
+```
+
+---
+
+## 6. Limitations & Next Steps
+
+### Signal spillover across collinear lineages
+
+Cell states that are **transcriptomically collinear** compete for
+ambiguous, niche-driven reads:
+
+- **Macroglial neighborhood**: Oligo, OPC, and Astro share transcriptomic
+  similarity; niche-aware gains in Oligo come partly at the expense of
+  OPC/Astro estimates.
+- **Perivascular compartment**: EndoMural and Micro share roles in immune
+  surveillance and blood-brain barrier maintenance; EndoMural gains can
+  come at Micro's expense.
+- **Pan-neuronal baseline**: Excit and Inhib share a broad neurotrophic
+  signaling repertoire; the much larger Excit population acts as a "sink"
+  for ambiguous reads, leaking signal away from Inhib.
+
+### The ExpSpe / CvSpe tradeoff
+
+Niche-aware deconvolution consistently **reduces absolute expression error**
+(ExpMAE, ExpRMSE) but this comes with a **reduction in covariance
+specificity (CvSpe)** for several cell states, evidence that gains in
+accuracy are partly achieved by *smearing* signal across collinear
+lineages rather than cleanly isolating it.

@@ -240,7 +240,7 @@ plot_ExpSpe <- function(ctse_res_mod, ctse_res_ori, gene_pressure, title = NULL,
     # Add the y=x line (identity line)
     geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "black", alpha = 0.6) +
     # Use a perceptually uniform color scale (magma or viridis)
-    scale_color_viridis_c(option = "magma", direction = -1, name = "Max Abs\nGene Pressure") +
+    scale_color_viridis_c(option = "magma", direction = -1, name = "Max Abs\nNiche Pressure") +
     theme_minimal() +
     labs(
       title = title,
